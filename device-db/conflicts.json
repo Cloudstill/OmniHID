@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "description": "Known official peripheral driver background processes that may lock or contend with HID channels on Windows.",
+  "conflicts": [
+    {
+      "vendor": "Logitech",
+      "vids": ["0x046D"],
+      "driver_name": "Logitech G HUB / Options+",
+      "processes": [
+        "lghub_agent.exe",
+        "lghub.exe",
+        "logioptionsplus_agent.exe",
+        "logi_lamparray_service.exe"
+      ],
+      "advice": "检测到罗技官方后台服务正在运行，可能导致 HID++ 报文超时或配置被覆盖，建议退出 G HUB / Options+ 后重试。"
+    },
+    {
+      "vendor": "Razer",
+      "vids": ["0x1532"],
+      "driver_name": "Razer Synapse",
+      "processes": [
+        "Razer Synapse 3.exe",
+        "Razer Synapse Service.exe",
+        "RazerCentralService.exe",
+        "RazerAppEngine.exe"
+      ],
+      "advice": "检测到雷蛇 Synapse 后台服务正在运行，可能会抢占设备控制通道。"
+    },
+    {
+      "vendor": "Corsair",
+      "vids": ["0x1B1C"],
+      "driver_name": "Corsair iCUE",
+      "processes": [
+        "iCUE.exe",
+        "Corsair.Service.exe"
+      ],
+      "advice": "检测到海盗船 iCUE 正在后台运行，可能会独占 HID 通道。"
+    },
+    {
+      "vendor": "SteelSeries",
+      "vids": ["0x1038"],
+      "driver_name": "SteelSeries GG",
+      "processes": [
+        "SteelSeriesGG.exe",
+        "SteelSeriesEngine.exe"
+      ],
+      "advice": "检测到赛睿 GG 正在后台运行，可能会与 OmniHID 产生通道竞争。"
+    },
+    {
+      "vendor": "ASUS ROG",
+      "vids": ["0x0B05"],
+      "driver_name": "ASUS Armoury Crate",
+      "processes": [
+        "ArmouryCrate.exe",
+        "ArmouryCrate.UserSessionHelper.exe",
+        "ArmourySocketServer.exe"
+      ],
+      "advice": "检测到华硕奥创中心正在运行，可能会占用外设 HID 接口。"
+    },
+    {
+      "vendor": "HyperX",
+      "vids": ["0x03F0", "0x0951"],
+      "driver_name": "HyperX NGENUITY",
+      "processes": [
+        "NGENUITY2.exe",
+        "NGENUITY2Helper.exe"
+      ],
+      "advice": "检测到 HyperX NGENUITY 正在后台运行。"
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+schema_version: 1
+id: "atk-compx-8k-wireless"
+name: "ATK / CompX 8K Wireless Mouse"
+vendor: "ATK / VGN"
+category: "mouse"
+
+match_rules:
+  - vid: 0x373B
+    pid: 0x11D8
+    usage_page: 0xFF02
+    usage: 0x0002
+  - vid: 0x3554
+    pid: 0xFA09
+    usage_page: 0xFF02
+    usage: 0x0002
+
+capabilities:
+  battery:
+    readable: true
+    has_charging_state: true
+    has_voltage: true
+  mouse:
+    dpi_min: 100
+    dpi_max: 26000
+    dpi_step: 50
+    max_stages: 6
+    polling_rates_hz: [125, 250, 500, 1000, 2000, 4000, 8000]
+    lod_mm: [1, 2]
+
+protocol:
+  type: "declarative_hid_v1"
+  report_id: 0x08
+  report_size: 17
+  checksum: "sum8_neg_last"
+  commands:
+    read_battery:
+      request: [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+      response:
+        match_prefix: [0x08, 0x04]
+        fields:
+          level:
+            offset: 6
+            type: "u8"
+            clamp_min: 0
+            clamp_max: 100
+          charging:
+            offset: 7
+            type: "bool"
+          voltage_hi:
+            offset: 8
+            type: "u8"
+          voltage_lo:
+            offset: 9
+            type: "u8"
+    set_polling_rate:
+      enum_map:
+        "125": 0x08
+        "250": 0x04
+        "500": 0x02
+        "1000": 0x01
+        "2000": 0x10
+        "4000": 0x20
+        "8000": 0x40
+      request_template: [0x08, 0x07, 0x00, 0x00, 0x00, 0x02, 0x00, "${value}", 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    set_dpi:
+      request_template: [0x08, 0x07, 0x00, 0x00, 0x0C, 0x04, "${dpi_hi}", "${dpi_lo}", "${dpi_hi}", "${dpi_lo}", 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]

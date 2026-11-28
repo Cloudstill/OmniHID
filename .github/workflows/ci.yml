@@ -1,0 +1,32 @@
+name: OmniHID CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-core-and-db:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Validate device-db specs & DFU safety guardrails
+        run: cargo run -p omnihid-cli -- validate-db
+
+  desktop-app:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck & build desktop shell
+        run: pnpm --filter @omnihid/desktop run typecheck && pnpm --filter @omnihid/desktop run build

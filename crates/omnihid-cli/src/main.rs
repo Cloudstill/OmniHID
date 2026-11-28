@@ -1,0 +1,538 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use omnihid_core::platform::{
+    enumerate_hid_endpoints, get_foreground_process_name, list_running_process_names,
+    open_transport, start_hotplug_watcher,
+};
+use omnihid_core::{
+    AdapterTier, DeviceDatabase, DeviceStatus, DiscoveryEngine, LeaseManager, LogicalDevice,
+    StateCache, TransportError,
+};
+use omnihid_protocols::{
+    DeclarativeDeviceSpec, Hidpp20Adapter, ProtocolAdapter, ProtocolError, ViaAdapter,
+};
+use serde::Serialize;
+
+#[derive(Parser)]
+#[command(
+    name = "omnihid-cli",
+    version,
+    about = "OmniHID hardware probe, hotplug watcher, declarative driver runner, and IPC bridge"
+)]
+struct Cli {
+    /// Path to device-db directory
+    #[arg(long, default_value = "device-db")]
+    db_dir: PathBuf,
+
+    /// Path to local state cache JSON
+    #[arg(long, default_value = ".omnihid/state_cache.json")]
+    cache_file: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Discover connected HID peripherals, protocol hints, WebHID matches, and driver conflicts
+    Probe {
+        /// Include raw OS HID endpoint table (all interfaces, including standard mouse/keyboard)
+        #[arg(long)]
+        all: bool,
+        /// Attempt safe read-only protocol handshakes (VIA / HID++ 2.0 / Declarative YAML)
+        #[arg(long)]
+        handshake: bool,
+        /// Emit machine-readable JSON (used by Electron Main Process bridge)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set mouse polling rate (Hz) on a supported Tier 2 Declarative device
+    SetPolling {
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        rate: u16,
+    },
+    /// Set mouse DPI on a supported Tier 2 Declarative device
+    SetDpi {
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        dpi: u32,
+    },
+    /// Watch foreground application (.exe) changes for auto-profile switching
+    WatchApp {
+        #[arg(long, default_value_t = 700)]
+        interval_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate all device-db YAML/JSON files including DFU/Bootloader safety guardrails (for CI)
+    ValidateDb,
+    /// Watch live OS USB/HID hotplug events (WM_DEVICECHANGE on Windows)
+    Watch {
+        /// Emit newline-delimited JSON events
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check running official peripheral driver background processes
+    Conflicts {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct ProbeReport {
+    total_raw_endpoints: usize,
+    logical_devices: Vec<LogicalDevice>,
+    active_conflicts: Vec<omnihid_core::ConflictWarning>,
+}
+
+fn enrich_with_declarative_specs(
+    devices: &mut [LogicalDevice],
+    specs: &[DeclarativeDeviceSpec],
+) {
+    for dev in devices {
+        if let Some(spec) = specs
+            .iter()
+            .find(|s| s.find_matching_endpoint(&dev.endpoints).is_some())
+        {
+            if let Some(ep) = spec.find_matching_endpoint(&dev.endpoints) {
+                dev.config_endpoint = Some(ep.clone());
+            }
+            dev.adapter_tier = AdapterTier::Declarative;
+            dev.protocol_hint = Some(format!("declarative:{}", spec.id));
+            dev.capabilities = spec.to_capability_manifest();
+        }
+    }
+}
+
+fn try_safe_handshake(
+    device: &mut LogicalDevice,
+    specs: &[DeclarativeDeviceSpec],
+    cache: &mut StateCache,
+) {
+    let Some(ep) = device.config_endpoint.clone() else {
+        return;
+    };
+
+    if let Some(spec_id) = device
+        .protocol_hint
+        .as_deref()
+        .and_then(|h| h.strip_prefix("declarative:"))
+    {
+        if let Some(spec) = specs.iter().find(|s| s.id == spec_id) {
+            match open_transport(&ep) {
+                Ok(mut transport) => match spec.execute_read_battery(transport.as_mut()) {
+                    Ok(bat) => {
+                        device.status = DeviceStatus::Online;
+                        device.snapshot.battery = Some(bat);
+                        cache.update(&device.id, device.snapshot.clone());
+                    }
+                    Err(ProtocolError::Transport(TransportError::Timeout(_))) => {
+                        device.status = DeviceStatus::Sleeping;
+                    }
+                    Err(_) => {}
+                },
+                Err(TransportError::ConflictLocked(_)) => {
+                    device.status = DeviceStatus::ConflictLocked;
+                }
+                Err(_) => {}
+            }
+        }
+        return;
+    }
+
+    if device.protocol_hint.as_deref() == Some("qmk_via") {
+        let adapter = ViaAdapter;
+        if let Ok(mut transport) = open_transport(&ep) {
+            if let Ok(caps) = adapter.probe_capabilities(transport.as_mut()) {
+                device.capabilities = caps;
+            }
+            if let Ok(kb) = adapter.read_keyboard_state(transport.as_mut()) {
+                device.snapshot.keyboard = Some(kb);
+                cache.update(&device.id, device.snapshot.clone());
+            }
+        }
+    } else if device.protocol_hint.as_deref() == Some("logitech_hidpp20") {
+        for dev_idx in [0xFFu8, 0x01u8] {
+            let adapter = Hidpp20Adapter::for_device_index(dev_idx);
+            if let Ok(mut transport) = open_transport(&ep) {
+                if let Ok(caps) = adapter.probe_capabilities(transport.as_mut()) {
+                    device.capabilities = caps;
+                    if let Ok(bat) = adapter.read_battery(transport.as_mut()) {
+                        device.snapshot.battery = Some(bat);
+                    }
+                    if let Ok(mouse) = adapter.read_mouse_state(transport.as_mut()) {
+                        device.snapshot.mouse = Some(mouse);
+                    }
+                    cache.update(&device.id, device.snapshot.clone());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let db = DeviceDatabase::load_from_dir(&cli.db_dir);
+    let specs = DeclarativeDeviceSpec::load_all_from_dir(cli.db_dir.join("devices"));
+
+    match cli.command {
+        Commands::Probe {
+            all,
+            handshake,
+            json,
+        } => {
+            let endpoints = enumerate_hid_endpoints();
+            let total_raw_endpoints = endpoints.len();
+            let running_procs = list_running_process_names();
+            let active_conflicts = db.find_all_active_conflicts(&running_procs);
+            let mut cache = StateCache::load_or_default(&cli.cache_file);
+            let leases = LeaseManager::new();
+
+            let engine = DiscoveryEngine::new(db);
+            let mut devices =
+                engine.build_logical_devices(endpoints.clone(), &running_procs, &cache, &leases);
+            enrich_with_declarative_specs(&mut devices, &specs);
+
+            if handshake {
+                for dev in &mut devices {
+                    try_safe_handshake(dev, &specs, &mut cache);
+                }
+                let _ = cache.save();
+            }
+
+            if json {
+                let report = ProbeReport {
+                    total_raw_endpoints,
+                    logical_devices: devices,
+                    active_conflicts,
+                };
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                return;
+            }
+
+            let real_count = devices.iter().filter(|d| !d.is_system_or_virtual).count();
+            println!(
+                "=== OmniHID Probe ({} peripherals, {} system/virtual, {} raw HID endpoints) ===",
+                real_count,
+                devices.len() - real_count,
+                total_raw_endpoints
+            );
+
+            if !active_conflicts.is_empty() {
+                println!("\n[!] Active Official Driver Conflicts Detected:");
+                for c in &active_conflicts {
+                    println!(
+                        "  - {} ({}) -> processes: {:?}",
+                        c.driver_name, c.vendor, c.running_processes
+                    );
+                }
+            }
+
+            println!("\n[Peripherals]");
+            for dev in devices.iter().filter(|d| !d.is_system_or_virtual) {
+                print_device_line(dev);
+            }
+
+            if all {
+                println!("\n[System / Virtual HID]");
+                for dev in devices.iter().filter(|d| d.is_system_or_virtual) {
+                    print_device_line(dev);
+                }
+            }
+        }
+        Commands::SetPolling { device_id, rate } => {
+            let endpoints = enumerate_hid_endpoints();
+            let running_procs = list_running_process_names();
+            let mut cache = StateCache::load_or_default(&cli.cache_file);
+            let leases = LeaseManager::new();
+            let engine = DiscoveryEngine::new(db);
+            let mut devices =
+                engine.build_logical_devices(endpoints, &running_procs, &cache, &leases);
+            enrich_with_declarative_specs(&mut devices, &specs);
+
+            let Some(dev) = devices.iter_mut().find(|d| d.id == device_id) else {
+                eprintln!("Device '{}' not found", device_id);
+                std::process::exit(1);
+            };
+            let Some(spec_id) = dev
+                .protocol_hint
+                .as_deref()
+                .and_then(|h| h.strip_prefix("declarative:"))
+            else {
+                eprintln!("Device '{}' does not have a declarative spec", device_id);
+                std::process::exit(1);
+            };
+            let Some(spec) = specs.iter().find(|s| s.id == spec_id) else {
+                eprintln!("Spec '{}' not loaded", spec_id);
+                std::process::exit(1);
+            };
+            let Some(ep) = dev.config_endpoint.as_ref() else {
+                eprintln!("Device '{}' has no config endpoint", device_id);
+                std::process::exit(1);
+            };
+
+            match open_transport(ep)
+                .map_err(ProtocolError::from)
+                .and_then(|mut t| spec.execute_set_polling_rate(t.as_mut(), rate))
+            {
+                Ok(()) => {
+                    let mouse = dev.snapshot.mouse.get_or_insert_with(Default::default);
+                    mouse.polling_rate_hz = Some(rate);
+                    cache.update(&dev.id, dev.snapshot.clone());
+                    let _ = cache.save();
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "device_id": device_id, "polling_rate_hz": rate })
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Failed to set polling rate: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::SetDpi { device_id, dpi } => {
+            let endpoints = enumerate_hid_endpoints();
+            let running_procs = list_running_process_names();
+            let mut cache = StateCache::load_or_default(&cli.cache_file);
+            let leases = LeaseManager::new();
+            let engine = DiscoveryEngine::new(db);
+            let mut devices =
+                engine.build_logical_devices(endpoints, &running_procs, &cache, &leases);
+            enrich_with_declarative_specs(&mut devices, &specs);
+
+            let Some(dev) = devices.iter_mut().find(|d| d.id == device_id) else {
+                eprintln!("Device '{}' not found", device_id);
+                std::process::exit(1);
+            };
+            let Some(spec_id) = dev
+                .protocol_hint
+                .as_deref()
+                .and_then(|h| h.strip_prefix("declarative:"))
+            else {
+                eprintln!("Device '{}' does not have a declarative spec", device_id);
+                std::process::exit(1);
+            };
+            let Some(spec) = specs.iter().find(|s| s.id == spec_id) else {
+                eprintln!("Spec '{}' not loaded", spec_id);
+                std::process::exit(1);
+            };
+            let Some(ep) = dev.config_endpoint.as_ref() else {
+                eprintln!("Device '{}' has no config endpoint", device_id);
+                std::process::exit(1);
+            };
+
+            match open_transport(ep)
+                .map_err(ProtocolError::from)
+                .and_then(|mut t| spec.execute_set_dpi(t.as_mut(), dpi))
+            {
+                Ok(()) => {
+                    let mouse = dev.snapshot.mouse.get_or_insert_with(Default::default);
+                    mouse.current_dpi = Some(dpi);
+                    cache.update(&dev.id, dev.snapshot.clone());
+                    let _ = cache.save();
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "device_id": device_id, "dpi": dpi })
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Failed to set DPI: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::WatchApp { interval_ms, json } => {
+            let mut last_app: Option<String> = None;
+            loop {
+                let current = get_foreground_process_name();
+                if current != last_app {
+                    if let Some(ref exe) = current {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({ "exe": exe, "timestamp": chrono::Utc::now() })
+                            );
+                        } else {
+                            println!("[FOREGROUND] {}", exe);
+                        }
+                    }
+                    last_app = current;
+                }
+                thread::sleep(Duration::from_millis(interval_ms.max(250)));
+            }
+        }
+        Commands::ValidateDb => {
+            let mut errors: Vec<String> = Vec::new();
+            let mut seen_ids: HashSet<String> = HashSet::new();
+
+            // 1. Validate conflicts.json & vendors.json
+            let conflicts_path = cli.db_dir.join("conflicts.json");
+            if let Ok(raw) = fs::read_to_string(&conflicts_path) {
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    errors.push(format!("conflicts.json invalid JSON: {}", e));
+                }
+            } else {
+                errors.push("Missing device-db/conflicts.json".to_string());
+            }
+
+            let vendors_path = cli.db_dir.join("webhid-directory").join("vendors.json");
+            if let Ok(raw) = fs::read_to_string(&vendors_path) {
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    errors.push(format!("vendors.json invalid JSON: {}", e));
+                }
+            } else {
+                errors.push("Missing device-db/webhid-directory/vendors.json".to_string());
+            }
+
+            // 2. Validate every Tier 2 YAML device file (syntax + DFU safety + duplicate IDs)
+            let devices_dir = cli.db_dir.join("devices");
+            let mut yaml_count = 0usize;
+            if let Ok(entries) = fs::read_dir(&devices_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+                        .unwrap_or(false)
+                    {
+                        yaml_count += 1;
+                        match DeclarativeDeviceSpec::load_from_yaml(&path) {
+                            Ok(spec) => {
+                                if !seen_ids.insert(spec.id.clone()) {
+                                    errors.push(format!(
+                                        "{}: duplicate device id '{}'",
+                                        path.display(),
+                                        spec.id
+                                    ));
+                                }
+                                if spec.match_rules.is_empty() {
+                                    errors.push(format!(
+                                        "{}: must define at least one match_rules entry",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(format!("{}: {}", path.display(), e));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if errors.is_empty() {
+                println!(
+                    "OK: Validated {} declarative YAML device specs, {} conflict rules, {} WebHID directory entries.",
+                    yaml_count,
+                    db.conflict_rules.len(),
+                    db.webhid_entries.len()
+                );
+            } else {
+                for err in &errors {
+                    eprintln!("[ERROR] {}", err);
+                }
+                std::process::exit(1);
+            }
+        }
+        Commands::Watch { json } => match start_hotplug_watcher() {
+            Ok(rx) => {
+                if !json {
+                    eprintln!("Watching Windows HID hotplug events (Ctrl+C to stop)...");
+                }
+                while let Ok(evt) = rx.recv() {
+                    if json {
+                        println!("{}", serde_json::to_string(&evt).unwrap());
+                    } else {
+                        println!("[HOTPLUG] {:?}", evt);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to start hotplug watcher: {}", e);
+                std::process::exit(1);
+            }
+        },
+        Commands::Conflicts { json } => {
+            let procs = list_running_process_names();
+            let active = db.find_all_active_conflicts(&procs);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&active).unwrap());
+            } else if active.is_empty() {
+                println!("No known conflicting peripheral driver processes running.");
+            } else {
+                for c in active {
+                    println!("{} ({}): {:?}", c.driver_name, c.vendor, c.running_processes);
+                    println!("  -> {}", c.advice);
+                }
+            }
+        }
+    }
+}
+
+fn print_device_line(dev: &LogicalDevice) {
+    let cfg = dev
+        .config_endpoint
+        .as_ref()
+        .map(|e| {
+            format!(
+                "UP=0x{:04X} U=0x{:04X} IF={:?} In={} Out={} Feat={}",
+                e.usage_page,
+                e.usage,
+                e.interface_number,
+                e.input_report_len,
+                e.output_report_len,
+                e.feature_report_len
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+
+    let webhid = dev
+        .webhid_fallback
+        .as_ref()
+        .map(|w| format!("{} ({})", w.label, w.url))
+        .unwrap_or_else(|| "-".to_string());
+
+    println!(
+        "• {} [{}] {:04X}:{:04X} | {:?} | {:?} | status={:?} | tier={:?} | proto={:?}",
+        dev.name,
+        dev.vendor,
+        dev.vid,
+        dev.pid,
+        dev.category,
+        dev.connection,
+        dev.status,
+        dev.adapter_tier,
+        dev.protocol_hint
+    );
+    println!(
+        "    endpoints={} | config_ch={} | webhid={}",
+        dev.endpoints.len(),
+        cfg,
+        webhid
+    );
+    if let Some(bat) = &dev.snapshot.battery {
+        let mv = bat
+            .voltage_mv
+            .map(|v| format!(", {}mV", v))
+            .unwrap_or_default();
+        println!(
+            "    battery: {}% (charging={}{})",
+            bat.level_percent, bat.charging, mv
+        );
+    }
+    if let Some(warn) = &dev.conflict_warning {
+        println!("    [CONFLICT] {}: {}", warn.driver_name, warn.advice);
+    }
+}

@@ -1,0 +1,58 @@
+schema_version: 1
+id: "example-paw3395-public"
+name: "Example PAW3395 Wireless Mouse (Template)"
+vendor: "GenericPublicSolution"
+category: "mouse"
+
+match:
+  - vid: 0x3554
+    pid: 0xFA09
+    connection: "dongle_24g"
+    usage_page: 0xFF02
+    usage: 0x0002
+
+webhid_fallback:
+  label: "官方网页驱动"
+  url: "https://hub.atk.pro/"
+  allowed_origins:
+    - "https://hub.atk.pro"
+
+capabilities:
+  battery:
+    readable: true
+    has_charging_state: true
+  mouse:
+    dpi_min: 100
+    dpi_max: 26000
+    dpi_step: 50
+    max_stages: 6
+    polling_rates_hz: [125, 250, 500, 1000, 2000, 4000]
+
+protocol:
+  type: "declarative_hid_v1"
+  report_id: 0x08
+  report_size: 17
+  checksum: "sum8_neg_last"
+  commands:
+    read_battery:
+      request: [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+      response:
+        match_prefix: [0x08, 0x04]
+        fields:
+          level:
+            offset: 6
+            type: "u8"
+            clamp_min: 0
+            clamp_max: 100
+          charging:
+            offset: 7
+            type: "bool"
+    set_polling_rate:
+      enum_map:
+        "125": 8
+        "250": 4
+        "500": 2
+        "1000": 1
+        "2000": 16
+        "4000": 32
+      request_template: [0x08, 0x07, 0x00, 0x00, 0x00, 0x01, "${value}", 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]

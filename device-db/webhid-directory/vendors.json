@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "description": "Tier 3 WebHID official web driver directory for zero-code plug-and-play container fallback.",
+  "entries": [
+    {
+      "id": "via-standard",
+      "vendor": "QMK / VIA",
+      "label": "VIA 网页改键",
+      "category": "keyboard",
+      "match_usage_page": "0xFF60",
+      "match_usage": "0x0061",
+      "vids": [],
+      "url": "https://usevia.app/",
+      "allowed_origins": ["https://usevia.app"]
+    },
+    {
+      "id": "keychron-launcher",
+      "vendor": "Keychron",
+      "label": "Keychron Launcher",
+      "category": "keyboard",
+      "vids": ["0x3434"],
+      "url": "https://launcher.keychron.com/",
+      "allowed_origins": ["https://launcher.keychron.com"]
+    },
+    {
+      "id": "wooting-wootility",
+      "vendor": "Wooting",
+      "label": "Wootility Web",
+      "category": "keyboard",
+      "vids": ["0x31E3", "0x03EB"],
+      "url": "https://wootility.io/",
+      "allowed_origins": ["https://wootility.io"]
+    },
+    {
+      "id": "atk-vgn-hub",
+      "vendor": "ATK / VGN",
+      "label": "ATK HUB 网页驱动",
+      "category": "mouse",
+      "vids": ["0x373B", "0x3554"],
+      "url": "https://hub.atk.pro/",
+      "allowed_origins": ["https://hub.atk.pro"]
+    },
+    {
+      "id": "mchose-hub",
+      "vendor": "MCHOSE 迈从",
+      "label": "MCHOSE HUB 网页驱动",
+      "category": "keyboard",
+      "vids": ["0x373E", "0x361D", "0x3837"],
+      "url": "https://www.mchose.com.cn/pages/hub",
+      "allowed_origins": ["https://www.mchose.com.cn", "https://hub.mchose.com.cn", "https://www.mchose.store"]
+    },
+    {
+      "id": "dareu-web",
+      "vendor": "Dareu 达尔优",
+      "label": "达尔优网页驱动",
+      "category": "keyboard",
+      "vids": ["0x260D"],
+      "url": "https://www.dareu.com/",
+      "allowed_origins": ["https://www.dareu.com"]
+    },
+    {
+      "id": "nuphy-console",
+      "vendor": "NuPhy",
+      "label": "NuPhy.io 网页驱动",
+      "category": "keyboard",
+      "vids": ["0x19F5"],
+      "url": "https://app.nuphy.io/",
+      "allowed_origins": ["https://app.nuphy.io"]
+    },
+    {
+      "id": "lamzu-aurora",
+      "vendor": "LAMZU",
+      "label": "LAMZU Aurora Web",
+      "category": "mouse",
+      "vids": ["0x373E"],
+      "url": "https://www.lamzu.net/",
+      "allowed_origins": ["https://www.lamzu.net"]
+    }
+  ]
+}

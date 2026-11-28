@@ -1,0 +1,14 @@
+{
+  "name": "omnihid-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "probe": "cargo run -p omnihid-cli -- probe",
+    "probe:all": "cargo run -p omnihid-cli -- probe --all",
+    "watch:hid": "cargo run -p omnihid-cli -- watch",
+    "test:rust": "cargo test --workspace",
+    "dev:desktop": "pnpm --filter @omnihid/desktop dev",
+    "build:desktop": "pnpm --filter @omnihid/desktop build"
+  }
+}
