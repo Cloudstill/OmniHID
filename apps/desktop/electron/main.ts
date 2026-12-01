@@ -403,8 +403,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('omnihid:get-profiles', async () => {
+    const config = profiles.getForEditing();
+    evaluateAutoSwitch();
     return {
-      config: profiles.get(),
+      config,
       foregroundExe: currentForegroundExe,
     };
   });

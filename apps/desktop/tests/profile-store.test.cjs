@@ -12,17 +12,36 @@ function fixture(t) {
   return { target, dir, store: createProfileStore(target, () => {}) };
 }
 
-test('malformed file cannot arm hardware rules; save validates unique IDs and round-trips', (t) => {
+test('malformed file cannot arm rules or be overwritten; retry reads the repaired file', (t) => {
   const { target, store } = fixture(t);
-  fs.writeFileSync(target, '{"autoSwitchEnabled":true,"rules":{}}');
+  const damaged = '{"autoSwitchEnabled":true,"rules":{}}';
+  fs.writeFileSync(target, damaged);
   assert.deepEqual(store.get(), { autoSwitchEnabled: false, rules: [] });
+  assert.throws(() => store.getForEditing(), /保留原文件/);
   const rule = { id: 'one', name: 'Game', deviceId: 'mouse', enabled: true, exe: 'game.exe', dpi: 800 };
   const next = { autoSwitchEnabled: true, rules: [rule] };
+  assert.throws(() => store.save(next), /保留原文件/);
+  assert.equal(fs.readFileSync(target, 'utf8'), damaged);
+  fs.writeFileSync(target, JSON.stringify(next));
+  assert.deepEqual(store.getForEditing(), next);
+  assert.deepEqual(store.get(), next);
   assert.throws(() => store.save({ ...next, rules: [rule, rule] }), /格式/);
   store.save(next);
-  assert.deepEqual(createProfileStore(target, assert.fail).get(), next);
+  assert.deepEqual(createProfileStore(target, assert.fail).getForEditing(), next);
   next.rules[0].dpi = 1600;
   assert.equal(store.get().rules[0].dpi, 800);
+});
+
+test('save before load checks existing bytes; manually moving the bad file permits a fresh start', (t) => {
+  const { target, store } = fixture(t);
+  const defaults = { autoSwitchEnabled: false, rules: [] };
+  fs.writeFileSync(target, '{');
+  assert.throws(() => store.save(defaults), /无法读取/);
+  fs.renameSync(target, target + '.saved');
+  assert.deepEqual(store.getForEditing(), defaults);
+  store.save(defaults);
+  assert.equal(fs.readFileSync(target + '.saved', 'utf8'), '{');
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), defaults);
 });
 
 test('filesystem failure leaves the prior in-memory configuration and cleans staging', (t) => {
