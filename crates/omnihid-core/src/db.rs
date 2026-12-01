@@ -216,36 +216,45 @@ impl DeviceDatabase {
     }
 
     pub fn match_webhid(&self, vid: u16, endpoints: &[HidEndpointInfo]) -> Option<WebHidFallback> {
-        // Prefer explicit VID match first
+        let mut best = None;
+        let mut best_rank = None;
         for entry in &self.webhid_entries {
-            if !entry.vids.is_empty() && entry.vids.contains(&vid) {
-                return Some(WebHidFallback {
-                    id: entry.id.clone(),
-                    vendor: entry.vendor.clone(),
-                    label: entry.label.clone(),
-                    url: entry.url.clone(),
-                    allowed_origins: entry.allowed_origins.clone(),
-                });
+            let explicit_vid = !entry.vids.is_empty();
+            if explicit_vid && !entry.vids.contains(&vid) {
+                continue;
             }
-        }
-        // Fallback to UsagePage/Usage match (e.g. VIA 0xFF60 / 0x0061)
-        for entry in &self.webhid_entries {
-            if let Some(up) = entry.match_usage_page {
-                let matched = endpoints.iter().any(|ep| {
-                    ep.usage_page == up && entry.match_usage.map_or(true, |u| ep.usage == u)
-                });
-                if matched {
-                    return Some(WebHidFallback {
-                        id: entry.id.clone(),
-                        vendor: entry.vendor.clone(),
-                        label: entry.label.clone(),
-                        url: entry.url.clone(),
-                        allowed_origins: entry.allowed_origins.clone(),
-                    });
+            let rank = match entry.match_usage_page {
+                Some(page)
+                    if endpoints.iter().any(|endpoint| {
+                        endpoint.vid == vid
+                            && endpoint.usage_page == page
+                            && entry
+                                .match_usage
+                                .map_or(true, |usage| endpoint.usage == usage)
+                    }) =>
+                {
+                    (explicit_vid, true, entry.match_usage.is_some())
                 }
+                None if explicit_vid && entry.match_usage.is_none() => (true, false, false),
+                _ => continue,
+            };
+
+            // Preserve explicit VID precedence, then prefer matching interface evidence.
+            // Equally specific entries do not prove which vendor owns this device.
+            if best_rank.map_or(true, |previous| rank > previous) {
+                best = Some(entry);
+                best_rank = Some(rank);
+            } else if best_rank == Some(rank) {
+                best = None;
             }
         }
-        None
+        best.map(|entry| WebHidFallback {
+            id: entry.id.clone(),
+            vendor: entry.vendor.clone(),
+            label: entry.label.clone(),
+            url: entry.url.clone(),
+            allowed_origins: entry.allowed_origins.clone(),
+        })
     }
 
     pub fn find_conflicts_for_vid(
@@ -322,5 +331,105 @@ pub fn known_vendor_name(vid: u16) -> Option<&'static str> {
         0x05AC => Some("Apple"),
         0x045E => Some("Microsoft"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice(
+        id: &str,
+        vids: &[u16],
+        page: Option<u16>,
+        usage: Option<u16>,
+    ) -> WebHidDirectoryEntry {
+        WebHidDirectoryEntry {
+            id: id.into(),
+            vendor: "Example".into(),
+            label: id.into(),
+            category: DeviceCategory::Mouse,
+            match_usage_page: page,
+            match_usage: usage,
+            vids: vids.to_vec(),
+            url: "https://example.com".into(),
+            allowed_origins: vec!["https://example.com".into()],
+        }
+    }
+
+    fn endpoint(vid: u16, page: u16, usage: u16) -> HidEndpointInfo {
+        HidEndpointInfo {
+            path: "mock://metadata".into(),
+            vid,
+            pid: 0x0100,
+            version_number: 1,
+            usage_page: page,
+            usage,
+            interface_number: None,
+            input_report_len: 0,
+            output_report_len: 0,
+            feature_report_len: 0,
+            manufacturer: None,
+            product: None,
+            serial_number: None,
+        }
+    }
+
+    #[test]
+    fn tied_vid_never_uses_directory_order() {
+        let vid = 0x373E;
+        let mut db = DeviceDatabase {
+            webhid_entries: vec![
+                choice("mchose", &[vid], None, None),
+                choice("lamzu", &[vid], None, None),
+            ],
+            ..DeviceDatabase::default()
+        };
+        assert!(db.match_webhid(vid, &[]).is_none());
+        db.webhid_entries.reverse();
+        assert!(db.match_webhid(vid, &[]).is_none());
+    }
+
+    #[test]
+    fn matching_interface_disambiguates_in_either_order() {
+        let vid = 0x373E;
+        let ep = endpoint(vid, 0xff60, 0x61);
+        let mut db = DeviceDatabase {
+            webhid_entries: vec![
+                choice("vendor-only", &[vid], None, None),
+                choice("specific-interface", &[vid], Some(0xff60), Some(0x61)),
+                choice("general-page", &[vid], Some(0xff60), None),
+                choice("global-via", &[], Some(0xff60), Some(0x61)),
+            ],
+            ..DeviceDatabase::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                db.match_webhid(vid, std::slice::from_ref(&ep)).unwrap().id,
+                "specific-interface"
+            );
+            db.webhid_entries.reverse();
+        }
+    }
+
+    #[test]
+    fn a_vid_scoped_interface_rule_is_not_a_global_fallback() {
+        let via = endpoint(0xABCD, 0xff60, 0x61);
+        let db = DeviceDatabase {
+            webhid_entries: vec![
+                choice("scoped", &[0x1234], Some(0xff60), Some(0x61)),
+                choice("standard-via", &[], Some(0xff60), Some(0x61)),
+            ],
+            ..DeviceDatabase::default()
+        };
+        assert_eq!(
+            db.match_webhid(via.vid, std::slice::from_ref(&via))
+                .unwrap()
+                .id,
+            "standard-via"
+        );
+        assert!(db
+            .match_webhid(0x1234, &[endpoint(0x1234, 0xff60, 0x62)])
+            .is_none());
     }
 }
