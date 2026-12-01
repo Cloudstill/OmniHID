@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { claimDesktopInstance } from './single-instance';
 import { registerCaptureDraftIpc } from './capture-drafts';
 import { foregroundReader, superviseWatcher } from './watcher';
 import { createProbeQueue } from './probe-queue';
@@ -255,6 +256,7 @@ function closeActiveWebHidLease(): void {
 
 function createMainWindow(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
     return;
@@ -541,24 +543,26 @@ function registerIpcHandlers(): void {
   });
 }
 
-app.whenReady().then(async () => {
-  registerIpcHandlers();
-  createTray();
-  createMainWindow();
-  startBackgroundBridges();
-  void runProbe(true).catch(() => {});
-});
+if (claimDesktopInstance(app, () => { if (!isQuitting) createMainWindow(); })) {
+  app.whenReady().then(async () => {
+    registerIpcHandlers();
+    createTray();
+    createMainWindow();
+    startBackgroundBridges();
+    void runProbe(true).catch(() => {});
+  });
 
-app.on('window-all-closed', () => {
-  // Stay resident in tray
-});
+  app.on('window-all-closed', () => {
+    // Stay resident in tray
+  });
 
-app.on('before-quit', () => {
-  isQuitting = true;
-  evaluateAutoSwitch();
-  closeActiveWebHidLease();
-  if (pollInterval) clearInterval(pollInterval);
-  if (hotplugDebounce) clearTimeout(hotplugDebounce);
-  stopHotplug?.();
-  stopAppWatch?.();
-});
+  app.on('before-quit', () => {
+    isQuitting = true;
+    evaluateAutoSwitch();
+    closeActiveWebHidLease();
+    if (pollInterval) clearInterval(pollInterval);
+    if (hotplugDebounce) clearTimeout(hotplugDebounce);
+    stopHotplug?.();
+    stopAppWatch?.();
+  });
+}
