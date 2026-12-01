@@ -8,14 +8,17 @@ on:
 
 jobs:
   rust-core-and-db:
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Validate device-db specs & DFU safety guardrails
-        run: cargo run -p omnihid-cli -- validate-db
+        run: cargo run --locked -p omnihid-cli -- validate-db
 
   desktop-app:
     runs-on: windows-latest
@@ -28,7 +31,7 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Test desktop refresh queue
+      - name: Test desktop refresh and WebHID policy
         run: pnpm --filter @omnihid/desktop test
       - name: Typecheck & build desktop shell
         run: pnpm --filter @omnihid/desktop run typecheck && pnpm --filter @omnihid/desktop run build

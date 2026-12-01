@@ -18,8 +18,9 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HIDP_STATUS_SUCCESS,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_SHARING_VIOLATION,
-    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+    ERROR_SHARING_VIOLATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -28,12 +29,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, RegisterClassW, RegisterDeviceNotificationW, TranslateMessage,
@@ -71,7 +72,13 @@ fn query_hid_string(
     query_fn: unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8,
 ) -> Option<String> {
     let mut buf = [0u16; 256];
-    let ok = unsafe { query_fn(handle, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32) };
+    let ok = unsafe {
+        query_fn(
+            handle,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 2) as u32,
+        )
+    };
     if ok != 0 {
         wide_buf_to_string(&buf)
     } else {
@@ -261,6 +268,70 @@ impl WinHidTransport {
         }
         Ok(Self { endpoint, handle })
     }
+
+    /// The caller must keep the buffer used by `start` alive until this method returns.
+    unsafe fn run_overlapped(
+        &mut self,
+        operation: &str,
+        timeout_ms: u32,
+        start: impl FnOnce(HANDLE, *mut u32, *mut OVERLAPPED) -> i32,
+    ) -> TransportResult<usize> {
+        let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
+        if event.is_null() {
+            return Err(TransportError::Io(format!(
+                "CreateEventW failed: {}",
+                GetLastError()
+            )));
+        }
+
+        let mut overlapped: OVERLAPPED = mem::zeroed();
+        overlapped.hEvent = event;
+        let mut bytes = 0u32;
+        let result = if start(self.handle, &mut bytes, &mut overlapped) != 0 {
+            Ok(bytes as usize)
+        } else {
+            let error = GetLastError();
+            if error != ERROR_IO_PENDING {
+                Err(TransportError::Io(format!("{operation} error {error}")))
+            } else {
+                let wait = WaitForSingleObject(event, timeout_ms);
+                if wait == WAIT_OBJECT_0 {
+                    if GetOverlappedResult(self.handle, &overlapped, &mut bytes, 0) != 0 {
+                        Ok(bytes as usize)
+                    } else {
+                        Err(TransportError::Io(format!(
+                            "{operation} completion error {}",
+                            GetLastError()
+                        )))
+                    }
+                } else {
+                    let wait_error = GetLastError();
+                    // CancelIoEx only requests cancellation. Drain completion before the
+                    // stack OVERLAPPED, caller's buffer, or event can be released.
+                    CancelIoEx(self.handle, &overlapped);
+                    let completed = GetOverlappedResult(self.handle, &overlapped, &mut bytes, 1);
+                    let completion_error = if completed != 0 { 0 } else { GetLastError() };
+                    if wait != WAIT_TIMEOUT {
+                        Err(TransportError::Io(format!(
+                            "{operation} wait failed: {wait_error}; completion error {completion_error}"
+                        )))
+                    } else if completed != 0 {
+                        // Completion and cancellation may race; don't report a successful write
+                        // as a timeout that would invite the caller to repeat it.
+                        Ok(bytes as usize)
+                    } else if completion_error == ERROR_OPERATION_ABORTED {
+                        Err(TransportError::Timeout(timeout_ms))
+                    } else {
+                        Err(TransportError::Io(format!(
+                            "{operation} completion error {completion_error}"
+                        )))
+                    }
+                }
+            }
+        };
+        CloseHandle(event);
+        result
+    }
 }
 
 impl Drop for WinHidTransport {
@@ -279,95 +350,22 @@ impl HidTransport for WinHidTransport {
     }
 
     fn write_report(&mut self, data: &[u8]) -> TransportResult<usize> {
+        let len = u32::try_from(data.len())
+            .map_err(|_| TransportError::Io("HID write buffer too large".into()))?;
         unsafe {
-            let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
-            if event.is_null() {
-                return Err(TransportError::Io("CreateEventW failed".to_string()));
-            }
-            let mut overlapped: OVERLAPPED = mem::zeroed();
-            overlapped.hEvent = event;
-            let mut written = 0u32;
-
-            let ok = WriteFile(
-                self.handle,
-                data.as_ptr(),
-                data.len() as u32,
-                &mut written,
-                &mut overlapped,
-            );
-            let result = if ok != 0 {
-                Ok(written as usize)
-            } else {
-                let err = GetLastError();
-                if err == ERROR_IO_PENDING {
-                    let wait = WaitForSingleObject(event, 1000);
-                    if wait == WAIT_OBJECT_0 {
-                        if GetOverlappedResult(self.handle, &overlapped, &mut written, 0) != 0 {
-                            Ok(written as usize)
-                        } else {
-                            Err(TransportError::Io(format!(
-                                "GetOverlappedResult write error {}",
-                                GetLastError()
-                            )))
-                        }
-                    } else {
-                        CancelIoEx(self.handle, &overlapped);
-                        Err(TransportError::Timeout(1000))
-                    }
-                } else {
-                    Err(TransportError::Io(format!("WriteFile error {}", err)))
-                }
-            };
-            CloseHandle(event);
-            result
+            self.run_overlapped("WriteFile", 1000, |handle, done, overlapped| {
+                WriteFile(handle, data.as_ptr(), len, done, overlapped)
+            })
         }
     }
 
     fn read_report_timeout(&mut self, buf: &mut [u8], timeout_ms: u32) -> TransportResult<usize> {
+        let len = u32::try_from(buf.len())
+            .map_err(|_| TransportError::Io("HID read buffer too large".into()))?;
         unsafe {
-            let event = CreateEventW(ptr::null(), 1, 0, ptr::null());
-            if event.is_null() {
-                return Err(TransportError::Io("CreateEventW failed".to_string()));
-            }
-            let mut overlapped: OVERLAPPED = mem::zeroed();
-            overlapped.hEvent = event;
-            let mut read_bytes = 0u32;
-
-            let ok = ReadFile(
-                self.handle,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read_bytes,
-                &mut overlapped,
-            );
-            let result = if ok != 0 {
-                Ok(read_bytes as usize)
-            } else {
-                let err = GetLastError();
-                if err == ERROR_IO_PENDING {
-                    let wait = WaitForSingleObject(event, timeout_ms);
-                    if wait == WAIT_OBJECT_0 {
-                        if GetOverlappedResult(self.handle, &overlapped, &mut read_bytes, 0) != 0 {
-                            Ok(read_bytes as usize)
-                        } else {
-                            Err(TransportError::Io(format!(
-                                "GetOverlappedResult read error {}",
-                                GetLastError()
-                            )))
-                        }
-                    } else if wait == WAIT_TIMEOUT {
-                        CancelIoEx(self.handle, &overlapped);
-                        Err(TransportError::Timeout(timeout_ms))
-                    } else {
-                        CancelIoEx(self.handle, &overlapped);
-                        Err(TransportError::Io("WaitForSingleObject failed".to_string()))
-                    }
-                } else {
-                    Err(TransportError::Io(format!("ReadFile error {}", err)))
-                }
-            };
-            CloseHandle(event);
-            result
+            self.run_overlapped("ReadFile", timeout_ms, |handle, done, overlapped| {
+                ReadFile(handle, buf.as_mut_ptr(), len, done, overlapped)
+            })
         }
     }
 

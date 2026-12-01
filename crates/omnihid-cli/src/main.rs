@@ -94,22 +94,28 @@ struct ProbeReport {
     active_conflicts: Vec<omnihid_core::ConflictWarning>,
 }
 
-fn enrich_with_declarative_specs(
-    devices: &mut [LogicalDevice],
-    specs: &[DeclarativeDeviceSpec],
-) {
+fn enrich_with_declarative_specs(devices: &mut [LogicalDevice], specs: &[DeclarativeDeviceSpec]) {
     for dev in devices {
-        if let Some(spec) = specs
-            .iter()
-            .find(|s| s.find_matching_endpoint(&dev.endpoints).is_some())
-        {
-            if let Some(ep) = spec.find_matching_endpoint(&dev.endpoints) {
-                dev.config_endpoint = Some(ep.clone());
-            }
+        if let Some((spec, endpoint)) = specs.iter().find_map(|spec| {
+            spec.find_matching_endpoint(&dev.endpoints)
+                .map(|endpoint| (spec, endpoint))
+        }) {
+            dev.config_endpoint = Some(endpoint.clone());
             dev.adapter_tier = AdapterTier::Declarative;
             dev.protocol_hint = Some(format!("declarative:{}", spec.id));
             dev.capabilities = spec.to_capability_manifest();
         }
+    }
+}
+
+fn ensure_native_access(status: &DeviceStatus) -> Result<(), TransportError> {
+    match status {
+        DeviceStatus::ConflictLocked => Err(TransportError::ConflictLocked(
+            "Close the running vendor driver before using native HID access".into(),
+        )),
+        DeviceStatus::LeasedWebhid => Err(TransportError::LeasedToWebHid),
+        DeviceStatus::Disconnected => Err(TransportError::NotFound("Device disconnected".into())),
+        DeviceStatus::Online | DeviceStatus::Sleeping => Ok(()),
     }
 }
 
@@ -118,6 +124,9 @@ fn try_safe_handshake(
     specs: &[DeclarativeDeviceSpec],
     cache: &mut StateCache,
 ) {
+    if ensure_native_access(&device.status).is_err() {
+        return;
+    }
     let Some(ep) = device.config_endpoint.clone() else {
         return;
     };
@@ -200,7 +209,7 @@ fn main() {
 
             let engine = DiscoveryEngine::new(db);
             let mut devices =
-                engine.build_logical_devices(endpoints.clone(), &running_procs, &cache, &leases);
+                engine.build_logical_devices(endpoints, &running_procs, &cache, &leases);
             enrich_with_declarative_specs(&mut devices, &specs);
 
             if handshake {
@@ -264,6 +273,10 @@ fn main() {
                 eprintln!("Device '{}' not found", device_id);
                 std::process::exit(1);
             };
+            if let Err(error) = ensure_native_access(&dev.status) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
             let Some(spec_id) = dev
                 .protocol_hint
                 .as_deref()
@@ -315,6 +328,10 @@ fn main() {
                 eprintln!("Device '{}' not found", device_id);
                 std::process::exit(1);
             };
+            if let Err(error) = ensure_native_access(&dev.status) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
             let Some(spec_id) = dev
                 .protocol_hint
                 .as_deref()
@@ -473,7 +490,10 @@ fn main() {
                 println!("No known conflicting peripheral driver processes running.");
             } else {
                 for c in active {
-                    println!("{} ({}): {:?}", c.driver_name, c.vendor, c.running_processes);
+                    println!(
+                        "{} ({}): {:?}",
+                        c.driver_name, c.vendor, c.running_processes
+                    );
                     println!("  -> {}", c.advice);
                 }
             }
@@ -534,5 +554,29 @@ fn print_device_line(dev: &LogicalDevice) {
     }
     if let Some(warn) = &dev.conflict_warning {
         println!("    [CONFLICT] {}: {}", warn.driver_name, warn.advice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_access_rejects_conflicts_and_leases_but_can_wake_sleeping_devices() {
+        for status in [DeviceStatus::Online, DeviceStatus::Sleeping] {
+            assert!(ensure_native_access(&status).is_ok());
+        }
+        assert!(matches!(
+            ensure_native_access(&DeviceStatus::ConflictLocked),
+            Err(TransportError::ConflictLocked(_))
+        ));
+        assert!(matches!(
+            ensure_native_access(&DeviceStatus::LeasedWebhid),
+            Err(TransportError::LeasedToWebHid)
+        ));
+        assert!(matches!(
+            ensure_native_access(&DeviceStatus::Disconnected),
+            Err(TransportError::NotFound(_))
+        ));
     }
 }

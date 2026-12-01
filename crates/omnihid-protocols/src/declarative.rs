@@ -200,45 +200,86 @@ impl DeclarativeDeviceSpec {
                 }
             }
         }
-        if self.protocol.report_size == 0 || self.protocol.report_size > 1024 {
+        let capacity = self.payload_capacity()?;
+        for (name, command) in &self.protocol.commands {
+            let request_len = command.request.as_ref().map_or(0, Vec::len);
+            let template_len = command.request_template.as_ref().map_or(0, Vec::len);
+            if request_len.max(template_len) > capacity {
+                return Err(ProtocolError::InvalidResponse(format!(
+                    "Command '{name}' exceeds report payload capacity {capacity}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn payload_capacity(&self) -> ProtocolResult<usize> {
+        let size = self.protocol.report_size;
+        if !(1..=1024).contains(&size) {
             return Err(ProtocolError::InvalidResponse(format!(
-                "Invalid report_size {}",
-                self.protocol.report_size
+                "Invalid report_size {size}"
+            )));
+        }
+        match self.protocol.checksum.as_deref() {
+            None => Ok(size),
+            Some("xor_last_byte" | "sum8_neg_last") => Ok(size - 1),
+            Some(other) => Err(ProtocolError::InvalidResponse(format!(
+                "Unsupported checksum '{other}'"
+            ))),
+        }
+    }
+
+    fn build_packet(&self, payload: &[u8]) -> ProtocolResult<Vec<u8>> {
+        let capacity = self.payload_capacity()?;
+        if payload.len() > capacity {
+            return Err(ProtocolError::InvalidResponse(format!(
+                "Payload exceeds report capacity {capacity}"
+            )));
+        }
+        let mut buf = vec![0u8; self.protocol.report_size];
+        buf[..payload.len()].copy_from_slice(payload);
+
+        match self.protocol.checksum.as_deref() {
+            Some("xor_last_byte") => {
+                buf[capacity] = buf[..capacity].iter().fold(0u8, |acc, &b| acc ^ b);
+            }
+            Some("sum8_neg_last") => {
+                let sum = buf[..capacity]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                buf[capacity] = 0x55u8.wrapping_sub(sum);
+            }
+            _ => {}
+        }
+        Ok(buf)
+    }
+
+    fn write_packet(transport: &mut dyn HidTransport, packet: &[u8]) -> ProtocolResult<()> {
+        let written = transport.write_report(packet)?;
+        if written != packet.len() {
+            return Err(ProtocolError::InvalidResponse(format!(
+                "Incomplete HID report write: {written}/{} bytes",
+                packet.len()
             )));
         }
         Ok(())
     }
 
-    pub fn build_packet(&self, payload: &[u8]) -> Vec<u8> {
-        let mut buf = vec![0u8; self.protocol.report_size];
-        let copy_len = payload.len().min(buf.len());
-        buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-
-        if let Some(csum) = self.protocol.checksum.as_deref() {
-            let last_idx = buf.len() - 1;
-            match csum {
-                "xor_last_byte" => {
-                    let xor = buf[..last_idx].iter().fold(0u8, |acc, &b| acc ^ b);
-                    buf[last_idx] = xor;
-                }
-                "sum8_neg_last" => {
-                    let sum = buf[..last_idx].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-                    buf[last_idx] = 0x55u8.wrapping_sub(sum);
-                }
-                _ => {}
-            }
-        }
-        buf
-    }
-
-    pub fn encode_template_command(&self, cmd_name: &str, value_key: &str) -> ProtocolResult<Vec<u8>> {
+    pub fn encode_template_command(
+        &self,
+        cmd_name: &str,
+        value_key: &str,
+    ) -> ProtocolResult<Vec<u8>> {
         let cmd = self
             .protocol
             .commands
             .get(cmd_name)
             .ok_or_else(|| ProtocolError::Unsupported(cmd_name.to_string()))?;
         let mapped = *cmd.enum_map.get(value_key).ok_or_else(|| {
-            ProtocolError::Unsupported(format!("{} value '{}' not in enum_map", cmd_name, value_key))
+            ProtocolError::Unsupported(format!(
+                "{} value '{}' not in enum_map",
+                cmd_name, value_key
+            ))
         })?;
         let template = cmd.request_template.as_ref().ok_or_else(|| {
             ProtocolError::InvalidResponse(format!("{} missing request_template", cmd_name))
@@ -257,7 +298,7 @@ impl DeclarativeDeviceSpec {
                 }
             }
         }
-        Ok(self.build_packet(&payload))
+        self.build_packet(&payload)
     }
 
     pub fn execute_set_polling_rate(
@@ -266,8 +307,7 @@ impl DeclarativeDeviceSpec {
         rate_hz: u16,
     ) -> ProtocolResult<()> {
         let packet = self.encode_template_command("set_polling_rate", &rate_hz.to_string())?;
-        transport.write_report(&packet)?;
-        Ok(())
+        Self::write_packet(transport, &packet)
     }
 
     /// Encodes and sends a `set_dpi` command using `${dpi_hi}`, `${dpi_lo}`, or `${dpi_step}` placeholders.
@@ -319,9 +359,8 @@ impl DeclarativeDeviceSpec {
             }
         }
 
-        let packet = self.build_packet(&payload);
-        transport.write_report(&packet)?;
-        Ok(())
+        let packet = self.build_packet(&payload)?;
+        Self::write_packet(transport, &packet)
     }
 
     pub fn execute_read_battery(
@@ -338,21 +377,24 @@ impl DeclarativeDeviceSpec {
             .as_ref()
             .ok_or_else(|| ProtocolError::InvalidResponse("missing request bytes".to_string()))?;
 
-        let packet = self.build_packet(req_bytes);
-        transport.write_report(&packet)?;
-
         let resp_spec = cmd
             .response
             .as_ref()
             .ok_or_else(|| ProtocolError::InvalidResponse("missing response spec".to_string()))?;
 
-        // Read up to 4 reports in case passive input reports arrive first
-        for _ in 0..4 {
-            let mut resp = vec![0u8; self.protocol.report_size.max(64)];
-            let n = transport.read_report_timeout(&mut resp, 450)?;
-            let resp_slice = &resp[..n];
+        let packet = self.build_packet(req_bytes)?;
+        Self::write_packet(transport, &packet)?;
 
-            if !resp_spec.match_prefix.is_empty() && !resp_slice.starts_with(&resp_spec.match_prefix)
+        // Read up to 4 reports in case passive input reports arrive first.
+        let mut resp = vec![0u8; self.protocol.report_size.max(64)];
+        for _ in 0..4 {
+            let n = transport.read_report_timeout(&mut resp, 450)?;
+            let resp_slice = resp.get(..n).ok_or_else(|| {
+                ProtocolError::InvalidResponse("HID report length exceeded buffer".into())
+            })?;
+
+            if !resp_spec.match_prefix.is_empty()
+                && !resp_slice.starts_with(&resp_spec.match_prefix)
             {
                 continue;
             }
@@ -367,7 +409,9 @@ impl DeclarativeDeviceSpec {
                         v.clamp(min, max)
                     })
                 })
-                .ok_or_else(|| ProtocolError::InvalidResponse("missing battery level".to_string()))?;
+                .ok_or_else(|| {
+                    ProtocolError::InvalidResponse("missing battery level".to_string())
+                })?;
 
             let charging = resp_spec
                 .fields
@@ -377,8 +421,14 @@ impl DeclarativeDeviceSpec {
                 .unwrap_or(false);
 
             let voltage_mv = match (
-                resp_spec.fields.get("voltage_hi").and_then(|f| resp_slice.get(f.offset).copied()),
-                resp_spec.fields.get("voltage_lo").and_then(|f| resp_slice.get(f.offset).copied()),
+                resp_spec
+                    .fields
+                    .get("voltage_hi")
+                    .and_then(|f| resp_slice.get(f.offset).copied()),
+                resp_spec
+                    .fields
+                    .get("voltage_lo")
+                    .and_then(|f| resp_slice.get(f.offset).copied()),
             ) {
                 (Some(hi), Some(lo)) => {
                     let mv = u16::from_be_bytes([hi, lo]);
@@ -409,6 +459,35 @@ impl DeclarativeDeviceSpec {
 mod tests {
     use super::*;
     use omnihid_core::MockHidTransport;
+
+    #[test]
+    fn reserves_checksum_space_without_truncating_commands() {
+        let mut spec: DeclarativeDeviceSpec = serde_yaml::from_str(
+            r#"
+schema_version: 1
+id: example
+name: Example
+vendor: Vendor
+category: mouse
+protocol:
+  type: declarative_hid_v1
+  report_size: 3
+  checksum: xor_last_byte
+  commands:
+    read_battery:
+      request: [8, 1]
+"#,
+        )
+        .unwrap();
+        assert!(spec.validate_safety().is_ok());
+        assert_eq!(spec.build_packet(&[8, 1]).unwrap(), [8, 1, 9]);
+        assert!(spec.build_packet(&[8, 1, 0]).is_err());
+
+        spec.protocol.report_size = 2;
+        assert!(spec.validate_safety().is_err());
+        spec.protocol.checksum = Some("typo".into());
+        assert!(spec.build_packet(&[]).is_err());
+    }
 
     #[test]
     fn blocks_dfu_commands_and_executes_safe_battery_and_polling_write() {
@@ -496,6 +575,9 @@ protocol:
         // 1600 = 0x0640
         assert_eq!(mock.written_reports[2][3], 0x06);
         assert_eq!(mock.written_reports[2][4], 0x40);
-        assert_eq!(mock.written_reports[2][16], 0x08 ^ 0x07 ^ 0x0C ^ 0x06 ^ 0x40);
+        assert_eq!(
+            mock.written_reports[2][16],
+            0x08 ^ 0x07 ^ 0x0C ^ 0x06 ^ 0x40
+        );
     }
 }
