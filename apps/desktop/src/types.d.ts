@@ -94,6 +94,8 @@ export interface LogicalDevice {
   webhid_fallback: WebHidFallback | null;
   conflict_warning: ConflictWarning | null;
   capabilities: CapabilityManifest;
+  /** Absent on older CLIs: do not assume that readable capabilities are writable. */
+  writable_controls?: { polling_rates_hz: number[]; dpi: boolean };
   snapshot: DeviceSnapshot;
 }
 

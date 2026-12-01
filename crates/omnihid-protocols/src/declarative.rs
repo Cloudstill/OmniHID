@@ -5,7 +5,7 @@ use std::path::Path;
 use chrono::Utc;
 use omnihid_core::{
     BatteryCapability, BatteryReading, CapabilityManifest, HidEndpointInfo, HidTransport,
-    MouseCapability,
+    MouseCapability, WritableControls,
 };
 use serde::Deserialize;
 
@@ -301,6 +301,38 @@ impl DeclarativeDeviceSpec {
         self.build_packet(&payload)
     }
 
+    /// Report only settings the active writer can encode. A YAML mouse capability alone
+    /// is not a promise that a setter exists (e.g. the bundled PAW3395 template).
+    pub fn writable_controls(&self) -> WritableControls {
+        let Some(mouse) = self.capabilities.as_ref().and_then(|c| c.mouse.as_ref()) else {
+            return WritableControls::default();
+        };
+        let uses = |command: &str, variable: &str| {
+            self.protocol.commands.get(command)
+                .and_then(|c| c.request_template.as_ref()).is_some_and(|template| {
+                    template.iter().any(|b| matches!(b, TemplateByte::Placeholder(v) if v == variable))
+                })
+        };
+        let mut rates = Vec::new();
+        if uses("set_polling_rate", "${value}") {
+            for &hz in &mouse.polling_rates_hz {
+                if hz > 0 && !rates.contains(&hz)
+                    && self.encode_template_command("set_polling_rate", &hz.to_string()).is_ok()
+                {
+                    rates.push(hz);
+                }
+            }
+        }
+        let valid_range = mouse.dpi_step > 0 && mouse.dpi_min > 0 && mouse.dpi_min <= mouse.dpi_max;
+        let byte_pair = uses("set_dpi", "${dpi_hi}") && uses("set_dpi", "${dpi_lo}") && mouse.dpi_max <= u16::MAX as u32;
+        let step_byte = valid_range && uses("set_dpi", "${dpi_step}") && mouse.dpi_min % mouse.dpi_step == 0
+            && mouse.dpi_max / mouse.dpi_step <= 256;
+        WritableControls {
+            polling_rates_hz: rates,
+            dpi: valid_range && (byte_pair || step_byte) && self.encode_dpi(mouse.dpi_min).is_ok(),
+        }
+    }
+
     pub fn execute_set_polling_rate(
         &self,
         transport: &mut dyn HidTransport,
@@ -316,6 +348,11 @@ impl DeclarativeDeviceSpec {
         transport: &mut dyn HidTransport,
         dpi: u32,
     ) -> ProtocolResult<()> {
+        let packet = self.encode_dpi(dpi)?;
+        Self::write_packet(transport, &packet)
+    }
+
+    fn encode_dpi(&self, dpi: u32) -> ProtocolResult<Vec<u8>> {
         let (min_dpi, max_dpi, step) = self
             .capabilities
             .as_ref()
@@ -359,8 +396,7 @@ impl DeclarativeDeviceSpec {
             }
         }
 
-        let packet = self.build_packet(&payload)?;
-        Self::write_packet(transport, &packet)
+        self.build_packet(&payload)
     }
 
     pub fn execute_read_battery(
@@ -459,6 +495,22 @@ impl DeclarativeDeviceSpec {
 mod tests {
     use super::*;
     use omnihid_core::MockHidTransport;
+
+    #[test]
+    fn writable_controls_follow_commands_not_only_mouse_capabilities() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../device-db/devices");
+        let spec = DeclarativeDeviceSpec::load_from_yaml(dir.join("example-paw3395.yaml")).unwrap();
+        assert!(spec.to_capability_manifest().mouse.unwrap().dpi_max > 0);
+        let controls = spec.writable_controls();
+        assert!(!controls.dpi);
+        assert!(controls.polling_rates_hz.contains(&4000));
+        let mut full = DeclarativeDeviceSpec::load_from_yaml(dir.join("atk-compx-8k.yaml")).unwrap();
+        assert!(full.writable_controls().dpi);
+        full.protocol.commands.get_mut("set_polling_rate").unwrap().enum_map.remove("1000");
+        assert!(!full.writable_controls().polling_rates_hz.contains(&1000));
+        full.protocol.commands.get_mut("set_dpi").unwrap().request_template = None;
+        assert!(!full.writable_controls().dpi);
+    }
 
     #[test]
     fn reserves_checksum_space_without_truncating_commands() {

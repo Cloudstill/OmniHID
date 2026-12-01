@@ -94,6 +94,7 @@ impl DiscoveryEngine {
                 webhid_fallback,
                 conflict_warning,
                 capabilities: CapabilityManifest::default(),
+                writable_controls: Default::default(),
                 snapshot,
             });
         }

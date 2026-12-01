@@ -104,6 +104,7 @@ fn enrich_with_declarative_specs(devices: &mut [LogicalDevice], specs: &[Declara
             dev.adapter_tier = AdapterTier::Declarative;
             dev.protocol_hint = Some(format!("declarative:{}", spec.id));
             dev.capabilities = spec.to_capability_manifest();
+            dev.writable_controls = spec.writable_controls();
         }
     }
 }

@@ -162,6 +162,13 @@ pub struct DeviceSnapshot {
     pub last_seen: Option<DateTime<Utc>>,
 }
 
+/// Settings supported by the matched CLI writer, independent of read-only hardware capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WritableControls {
+    pub polling_rates_hz: Vec<u16>,
+    pub dpi: bool,
+}
+
 /// High-level deduplicated logical peripheral presented to the UI & tray.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogicalDevice {
@@ -182,6 +189,8 @@ pub struct LogicalDevice {
     pub webhid_fallback: Option<WebHidFallback>,
     pub conflict_warning: Option<ConflictWarning>,
     pub capabilities: CapabilityManifest,
+    #[serde(default)]
+    pub writable_controls: WritableControls,
     pub snapshot: DeviceSnapshot,
 }
 
