@@ -12,7 +12,8 @@ import {
 import { execFile, spawn, ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
+import { promisify, TextDecoder } from 'node:util';
+import { createProbeQueue } from './probe-queue';
 
 const execFileAsync = promisify(execFile);
 
@@ -45,6 +46,7 @@ let tray: Tray | null = null;
 let hotplugProc: ChildProcess | null = null;
 let appWatchProc: ChildProcess | null = null;
 let pollInterval: NodeJS.Timeout | null = null;
+let hotplugDebounce: NodeJS.Timeout | null = null;
 let activeWebHid: ActiveWebHidLease | null = null;
 let lastKnownDevices: any[] = [];
 let currentForegroundExe: string | null = null;
@@ -159,7 +161,7 @@ function maybeNotifyLowBattery(devices: any[]): void {
   }
 }
 
-async function runProbe(handshake = false): Promise<any> {
+const runProbe = createProbeQueue(async (handshake) => {
   const cli = resolveCliBinary();
   const args = ['--db-dir', DB_DIR, 'probe', '--json'];
   if (handshake && !activeWebHid) {
@@ -184,72 +186,66 @@ async function runProbe(handshake = false): Promise<any> {
   lastKnownDevices = parsed.logical_devices ?? [];
   maybeNotifyLowBattery(lastKnownDevices);
   refreshTrayMenu();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('omnihid:probe-updated', parsed);
+  }
   return parsed;
-}
+});
 
 function startBackgroundBridges(): void {
   const cli = resolveCliBinary();
 
   // 1. Native Windows WM_DEVICECHANGE HID hotplug watcher
-  try {
-    hotplugProc = spawn(cli, ['--db-dir', DB_DIR, 'watch', '--json'], {
-      cwd: REPO_ROOT,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    let debounceTimer: NodeJS.Timeout | null = null;
-    hotplugProc.stdout?.on('data', () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(async () => {
-        try {
-          await runProbe(false);
-          mainWindow?.webContents.send('omnihid:hotplug');
-        } catch {
-          // ignore transient errors
-        }
-      }, 350);
-    });
-  } catch {
-    hotplugProc = null;
-  }
+  const hotplug = spawn(cli, ['--db-dir', DB_DIR, 'watch', '--json'], {
+    cwd: REPO_ROOT,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  hotplugProc = hotplug;
+  hotplug.on('error', (error) => {
+    console.warn('OmniHID hotplug watcher could not start:', error.message);
+  });
+  hotplug.stdout?.on('data', () => {
+    if (hotplugDebounce) clearTimeout(hotplugDebounce);
+    hotplugDebounce = setTimeout(() => {
+      hotplugDebounce = null;
+      void runProbe(false, true).catch(() => {});
+    }, 350);
+  });
 
   // 2. Read-only foreground window .exe watcher for Auto-Profile switching
-  try {
-    appWatchProc = spawn(cli, ['--db-dir', DB_DIR, 'watch-app', '--json', '--interval-ms', '800'], {
-      cwd: REPO_ROOT,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    let lineBuf = '';
-    appWatchProc.stdout?.on('data', (chunk: Buffer) => {
-      lineBuf += chunk.toString('utf-8');
-      const lines = lineBuf.split(/\r?\n/);
-      lineBuf = lines.pop() ?? '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const evt = JSON.parse(trimmed);
-          if (typeof evt.exe === 'string') {
-            currentForegroundExe = evt.exe;
-            mainWindow?.webContents.send('omnihid:foreground-app', evt.exe);
-            void evaluateAutoSwitch(evt.exe);
-          }
-        } catch {
-          // ignore malformed line
+  const appWatch = spawn(cli, ['--db-dir', DB_DIR, 'watch-app', '--json', '--interval-ms', '800'], {
+    cwd: REPO_ROOT,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  appWatchProc = appWatch;
+  appWatch.on('error', (error) => {
+    console.warn('OmniHID foreground watcher could not start:', error.message);
+  });
+  const decoder = new TextDecoder();
+  let lineBuf = '';
+  appWatch.stdout?.on('data', (chunk: Buffer) => {
+    lineBuf += decoder.decode(chunk, { stream: true });
+    const lines = lineBuf.split(/\r?\n/);
+    lineBuf = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const evt = JSON.parse(trimmed);
+        if (typeof evt.exe === 'string') {
+          currentForegroundExe = evt.exe;
+          mainWindow?.webContents.send('omnihid:foreground-app', evt.exe);
+          void evaluateAutoSwitch(evt.exe);
         }
+      } catch {
+        // ignore malformed line
       }
-    });
-  } catch {
-    appWatchProc = null;
-  }
+    }
+  });
 
   // 3. Gentle 60s background battery refresh (skipped when WebHID lease is active)
   pollInterval = setInterval(() => {
-    if (activeWebHid) return;
-    void runProbe(true)
-      .then(() => {
-        mainWindow?.webContents.send('omnihid:hotplug');
-      })
-      .catch(() => {});
+    if (!activeWebHid) void runProbe(true).catch(() => {});
   }, 60_000);
 }
 
@@ -341,18 +337,13 @@ function refreshTrayMenu(): void {
     {
       label: '立即同步电量与状态',
       click: () => {
-        void runProbe(true);
+        void runProbe(true).catch((error) => console.warn('OmniHID refresh failed:', error.message));
       },
     },
     { type: 'separator' },
     {
       label: '退出 OmniHID',
       click: () => {
-        isQuitting = true;
-        closeActiveWebHidLease();
-        if (pollInterval) clearInterval(pollInterval);
-        hotplugProc?.kill();
-        appWatchProc?.kill();
         app.quit();
       },
     },
@@ -502,8 +493,16 @@ function registerIpcHandlers(): void {
         view,
       };
 
-      await view.webContents.loadURL(opts.url);
-      return { ok: true };
+      try {
+        await view.webContents.loadURL(opts.url);
+        return { ok: activeWebHid?.view === view };
+      } catch (error) {
+        if (activeWebHid?.view === view) {
+          closeActiveWebHidLease();
+          void runProbe(false, true).catch(() => {});
+        }
+        throw error;
+      }
     }
   );
 
@@ -522,7 +521,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('omnihid:close-webhid', async () => {
     closeActiveWebHidLease();
-    void runProbe(false);
+    void runProbe(false, true).catch(() => {});
     return { ok: true };
   });
 }
@@ -543,6 +542,7 @@ app.on('before-quit', () => {
   isQuitting = true;
   closeActiveWebHidLease();
   if (pollInterval) clearInterval(pollInterval);
+  if (hotplugDebounce) clearTimeout(hotplugDebounce);
   hotplugProc?.kill();
   appWatchProc?.kill();
 });

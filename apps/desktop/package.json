@@ -9,7 +9,8 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build": "pnpm run build:renderer && pnpm run build:electron",
     "start": "pnpm run build && electron .",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "pnpm run build:electron && node --test tests/probe-queue.test.cjs"
   },
   "dependencies": {
     "react": "^19.0.0",

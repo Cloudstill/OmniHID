@@ -149,7 +149,7 @@ export interface OmniHidApi {
   }) => Promise<{ ok: boolean }>;
   resizeWebHidView: (bounds: { x: number; y: number; width: number; height: number }) => Promise<void>;
   closeWebHidView: () => Promise<{ ok: boolean }>;
-  onHotplug: (cb: () => void) => () => void;
+  onProbeUpdated: (cb: (report: ProbeReport) => void) => () => void;
   onSnifferPacket: (cb: (packet: SnifferPacket) => void) => () => void;
   onForegroundApp: (cb: (exe: string) => void) => () => void;
   onProfileApplied: (cb: (info: { ruleId: string; ruleName: string; exe: string }) => void) => () => void;

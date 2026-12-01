@@ -76,6 +76,7 @@ export function App() {
   const [newRuleDpi, setNewRuleDpi] = useState<number>(1600);
 
   const webHidHostRef = useRef<HTMLDivElement | null>(null);
+  const webHidRequest = useRef(0);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -86,19 +87,16 @@ export function App() {
     if (!window.omnihid) return;
     setLoading(true);
     try {
-      const data = await window.omnihid.probe(handshake);
-      setReport(data);
-      if (!selectedId) {
-        const firstReal =
-          data.logical_devices.find((d) => !d.is_system_or_virtual) ?? data.logical_devices[0];
-        if (firstReal) setSelectedId(firstReal.id);
-      }
+      await window.omnihid.probe(handshake);
+    } catch (err) {
+      showToast(`同步外设失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    const unsubProbe = window.omnihid?.onProbeUpdated(setReport);
     void refreshDevices(true);
     window.omnihid?.getWebHidDirectory().then(setDirectory).catch(() => {});
     window.omnihid
@@ -109,9 +107,6 @@ export function App() {
       })
       .catch(() => {});
 
-    const unsubHotplug = window.omnihid?.onHotplug(() => {
-      void refreshDevices(false);
-    });
     const unsubSniffer = window.omnihid?.onSnifferPacket((pkt) => {
       setPackets((prev) => [pkt, ...prev].slice(0, 120));
     });
@@ -122,7 +117,7 @@ export function App() {
       showToast(`已自动切换场景：${info.ruleName} (${info.exe})`);
     });
     return () => {
-      unsubHotplug?.();
+      unsubProbe?.();
       unsubSniffer?.();
       unsubApp?.();
       unsubApplied?.();
@@ -137,7 +132,7 @@ export function App() {
       y: rect.top,
       width: rect.width,
       height: rect.height,
-    });
+    }).catch(() => {});
   };
 
   useEffect(() => {
@@ -162,7 +157,7 @@ export function App() {
     }
   }, [selected?.id, selected?.snapshot.mouse?.current_dpi]);
 
-  const handleOpenWebHid = async (entry: {
+  const handleOpenWebHid = (entry: {
     deviceId: string;
     label: string;
     url: string;
@@ -170,28 +165,42 @@ export function App() {
     vid: number;
     pid: number;
   }) => {
+    const api = window.omnihid;
+    if (!api) return;
+    const request = ++webHidRequest.current;
     setActiveTab('webhid');
     setWebHidLabel(entry.label);
     requestAnimationFrame(async () => {
-      const rect = webHidHostRef.current?.getBoundingClientRect();
-      if (!rect || !window.omnihid) return;
-      await window.omnihid.openWebHidView({
-        ...entry,
-        bounds: {
-          x: rect.left,
-          y: rect.top,
-          width: rect.width,
-          height: rect.height,
-        },
-      });
+      if (request !== webHidRequest.current) return;
+      try {
+        const rect = webHidHostRef.current?.getBoundingClientRect();
+        if (!rect) throw new Error('网页驱动容器未就绪');
+        const result = await api.openWebHidView({
+          ...entry,
+          bounds: {
+            x: rect.left,
+            y: rect.top,
+            width: rect.width,
+            height: rect.height,
+          },
+        });
+        if (!result.ok) throw new Error('网页驱动容器未打开');
+      } catch (err) {
+        if (request !== webHidRequest.current) return;
+        setWebHidLabel(null);
+        setActiveTab('native');
+        showToast(`打开网页驱动失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     });
   };
 
-  const handleCloseWebHid = async () => {
-    await window.omnihid?.closeWebHidView();
+  const handleCloseWebHid = (nextTab: 'native' | 'directory' | 'profiles' = 'native') => {
+    ++webHidRequest.current;
     setWebHidLabel(null);
-    setActiveTab('native');
-    void refreshDevices(false);
+    setActiveTab(nextTab);
+    void window.omnihid?.closeWebHidView().catch((err: unknown) => {
+      showToast(`关闭网页驱动失败：${err instanceof Error ? err.message : String(err)}`);
+    });
   };
 
   const handleToggleSniffer = async () => {
@@ -318,8 +327,8 @@ export function App() {
           <button
             className={`btn ${activeTab === 'profiles' ? 'primary' : ''}`}
             onClick={() => {
-              if (activeTab === 'webhid') void handleCloseWebHid();
-              setActiveTab('profiles');
+              if (activeTab === 'webhid') handleCloseWebHid('profiles');
+              else setActiveTab('profiles');
             }}
           >
             场景联动
@@ -327,8 +336,8 @@ export function App() {
           <button
             className={`btn ${activeTab === 'directory' ? 'primary' : ''}`}
             onClick={() => {
-              if (activeTab === 'webhid') void handleCloseWebHid();
-              setActiveTab('directory');
+              if (activeTab === 'webhid') handleCloseWebHid('directory');
+              else setActiveTab('directory');
             }}
           >
             WebHID

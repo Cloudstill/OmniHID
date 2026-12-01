@@ -15,10 +15,10 @@ contextBridge.exposeInMainWorld('omnihid', {
   openWebHidView: (opts: unknown) => ipcRenderer.invoke('omnihid:open-webhid', opts),
   resizeWebHidView: (bounds: unknown) => ipcRenderer.invoke('omnihid:resize-webhid', bounds),
   closeWebHidView: () => ipcRenderer.invoke('omnihid:close-webhid'),
-  onHotplug: (cb: () => void) => {
-    const listener = () => cb();
-    ipcRenderer.on('omnihid:hotplug', listener);
-    return () => ipcRenderer.removeListener('omnihid:hotplug', listener);
+  onProbeUpdated: (cb: (report: unknown) => void) => {
+    const listener = (_evt: unknown, report: unknown) => cb(report);
+    ipcRenderer.on('omnihid:probe-updated', listener);
+    return () => ipcRenderer.removeListener('omnihid:probe-updated', listener);
   },
   onSnifferPacket: (cb: (packet: unknown) => void) => {
     const listener = (_evt: unknown, packet: unknown) => cb(packet);

@@ -28,5 +28,7 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Test desktop refresh queue
+        run: pnpm --filter @omnihid/desktop test
       - name: Typecheck & build desktop shell
         run: pnpm --filter @omnihid/desktop run typecheck && pnpm --filter @omnihid/desktop run build
