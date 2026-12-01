@@ -196,11 +196,28 @@ test('profile setup survives failures, preserves existing rules, and exposes onl
   assert.equal(await evaluate('fixture.writes.length'), 2);
   await evaluate("document.querySelector('[aria-label=\"删除规则：工作模式\"]').focus(); document.activeElement.click()");
   await until("document.querySelector('dialog').open && document.activeElement.textContent === '取消'");
+  // Defer delivery of the first dialog's native close event until a different
+  // rule is already open, reproducing the race independent of frame timing.
+  await evaluate(`document.querySelector('dialog').addEventListener('close', (event) => {
+    event.stopImmediatePropagation();
+    fixture.replayClose = () => event.target.dispatchEvent(new Event('close'));
+  }, { capture: true, once: true })`);
   await key('Escape', 'Escape', 27);
   await until("!document.querySelector('dialog').open && document.activeElement.getAttribute('aria-label') === '删除规则：工作模式'");
   assert.equal(await evaluate('fixture.config.rules.length'), 2);
-  await evaluate("document.querySelector('[aria-label=\"删除规则：game.exe\"]').click()");
-  await until("document.querySelector('dialog').open");
+  await until("typeof fixture.replayClose === 'function'");
+  const gameDelete = "document.querySelector('[aria-label=\"删除规则：game.exe\"]')";
+  const gameDialogOpen = "document.querySelector('dialog').open && document.querySelector('#delete-rule-title').textContent.includes('game.exe')";
+  await evaluate(`${gameDelete}.focus(); document.activeElement.click()`);
+  await until(gameDialogOpen);
+  await evaluate('fixture.replayClose()');
+  await send('Runtime.evaluate', { expression: 'new Promise(requestAnimationFrame)', awaitPromise: true });
+  assert.equal(await evaluate(gameDialogOpen), true, 'a prior close cannot clear a new rule');
+  await evaluate("fixture.button('取消').click()");
+  await until(`!document.querySelector('dialog').open && document.activeElement === ${gameDelete}`);
+  assert.equal(await evaluate('fixture.config.rules.length'), 2);
+  await evaluate(`${gameDelete}.click()`);
+  await until(gameDialogOpen);
   await evaluate("fixture.button('确认删除').click()");
   await until("fixture.config.rules.length === 1 && document.activeElement.textContent.includes('已保存的规则')");
   for (const width of [960, 640, 390]) {

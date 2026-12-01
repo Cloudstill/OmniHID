@@ -39,6 +39,13 @@ export function ProfilePanel({ selected, devices }: { selected?: LogicalDevice; 
     if (deleting) dialog.current?.showModal();
   }, [deleting]);
 
+  function dismissDeleteDialog() {
+    // Clear this selection synchronously with the dismissal, not in the
+    // delayed native close event (a different rule may already be open).
+    dialog.current?.close();
+    setDeleting(null);
+  }
+
   const save = async (next: ProfileConfig, success: string) => {
     if (!api || !config || busy.current) return false;
     busy.current = true;
@@ -118,15 +125,18 @@ export function ProfilePanel({ selected, devices }: { selected?: LogicalDevice; 
           ))}</ul>}
       </section>
       <dialog ref={dialog} className="profile-dialog" aria-labelledby="delete-rule-title"
-        onClose={() => setDeleting(null)}>
+        onCancel={(event) => {
+          event.preventDefault();
+          dismissDeleteDialog();
+        }}>
         <h2 id="delete-rule-title">删除“{deleting?.name}”？</h2>
         <p>删除后将不再按此规则切换参数，其他规则不受影响。</p>
         <div className="dialog-actions">
-          <button autoFocus className="btn" onClick={() => dialog.current?.close()}>取消</button>
+          <button autoFocus className="btn" onClick={dismissDeleteDialog}>取消</button>
           <button className="btn danger" onClick={async () => {
             const rule = deleting;
             if (!rule) return;
-            dialog.current?.close();
+            dismissDeleteDialog();
             if (await save({ ...config, rules: config.rules.filter((r) => r.id !== rule.id) },
               `已删除“${rule.name}”。`)) listTitle.current?.focus();
           }}>确认删除</button>
