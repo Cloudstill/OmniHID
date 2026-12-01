@@ -69,6 +69,8 @@ export function App() {
     autoSwitchEnabled: false,
     rules: [],
   });
+  const [profileSaving, setProfileSaving] = useState(false);
+  const profileSaveInFlight = useRef(false);
   const [foregroundExe, setForegroundExe] = useState<string | null>(null);
   const [newRuleName, setNewRuleName] = useState('FPS 游戏模式');
   const [newRuleExe, setNewRuleExe] = useState('cs2.exe');
@@ -245,27 +247,42 @@ export function App() {
     showToast(`已保存草稿至 ${res.path}`);
   };
 
-  const persistProfiles = async (next: ProfileConfig) => {
-    setProfileConfig(next);
-    await window.omnihid?.saveProfiles(next);
+  const persistProfiles = async (next: ProfileConfig): Promise<boolean> => {
+    if (!window.omnihid || profileSaveInFlight.current) return false;
+    profileSaveInFlight.current = true;
+    setProfileSaving(true);
+    try {
+      const result = await window.omnihid.saveProfiles(next);
+      if (!result.ok) throw new Error('设置未保存');
+      setProfileConfig(next);
+      return true;
+    } catch (err) {
+      showToast(`保存联动规则失败：${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    } finally {
+      profileSaveInFlight.current = false;
+      setProfileSaving(false);
+    }
   };
 
   const handleAddRule = async () => {
     if (!selected) return;
+    const exe = newRuleExe.trim() || '*';
     const rule: ProfileRule = {
-      id: `rule-${Date.now()}`,
-      name: newRuleName.trim() || newRuleExe,
-      exe: newRuleExe.trim() || '*',
+      id: `rule-${crypto.randomUUID()}`,
+      name: newRuleName.trim() || exe,
+      exe,
       deviceId: selected.id,
       pollingRateHz: newRulePolling,
       dpi: newRuleDpi,
       enabled: true,
     };
-    await persistProfiles({
+    if (await persistProfiles({
       ...profileConfig,
       rules: [...profileConfig.rules, rule],
-    });
-    showToast(`已添加联动规则：${rule.exe} -> ${rule.pollingRateHz}Hz / ${rule.dpi} DPI`);
+    })) {
+      showToast(`已添加联动规则：${rule.exe} -> ${rule.pollingRateHz}Hz / ${rule.dpi} DPI`);
+    }
   };
 
   const handleDeleteRule = async (id: string) => {
@@ -484,6 +501,7 @@ export function App() {
                 </div>
                 <button
                   className={`btn ${profileConfig.autoSwitchEnabled ? 'primary' : ''}`}
+                  disabled={profileSaving}
                   onClick={() =>
                     void persistProfiles({
                       ...profileConfig,
@@ -531,7 +549,7 @@ export function App() {
                     onChange={(e) => setNewRuleDpi(Number(e.target.value))}
                     placeholder="DPI"
                   />
-                  <button className="btn primary" onClick={() => void handleAddRule()} disabled={!selected}>
+                  <button className="btn primary" onClick={() => void handleAddRule()} disabled={!selected || profileSaving}>
                     添加规则
                   </button>
                 </div>
@@ -553,7 +571,7 @@ export function App() {
                             目标设备：{r.deviceId} · {r.pollingRateHz ?? '-'} Hz · {r.dpi ?? '-'} DPI
                           </div>
                         </div>
-                        <button className="btn" onClick={() => void handleDeleteRule(r.id)}>
+                        <button className="btn" disabled={profileSaving} onClick={() => void handleDeleteRule(r.id)}>
                           删除
                         </button>
                       </div>

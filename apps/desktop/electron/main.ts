@@ -15,6 +15,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
 import { createProbeQueue } from './probe-queue';
+import { createProfileScheduler, selectProfile } from './profile-scheduler';
+import { createProfileStore } from './profile-store';
 import {
   httpsOrigin, isAllowedWebHidOrigin, pickWebHidDeviceId, WebHidTarget,
 } from './webhid-policy';
@@ -38,21 +40,6 @@ interface ActiveWebHidLease {
   cleanup: () => void;
 }
 
-interface ProfileRule {
-  id: string;
-  name: string;
-  exe: string; // e.g. "cs2.exe" or "*" for desktop fallback
-  deviceId: string;
-  pollingRateHz?: number;
-  dpi?: number;
-  enabled: boolean;
-}
-
-interface ProfileConfig {
-  autoSwitchEnabled: boolean;
-  rules: ProfileRule[];
-}
-
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let hotplugProc: ChildProcess | null = null;
@@ -63,7 +50,7 @@ let activeWebHid: ActiveWebHidLease | null = null;
 let nativeOperations = 0;
 let lastKnownDevices: LogicalDevice[] = [];
 let currentForegroundExe: string | null = null;
-let lastAppliedRuleId: string | null = null;
+const manuallySetDevices = new Set<string>();
 let snifferEnabled = false;
 let isQuitting = false;
 const lastLowBatteryAlertMs = new Map<string, number>();
@@ -80,24 +67,9 @@ function resolveCliBinary(): string {
   return 'omnihid-cli';
 }
 
-function loadProfileConfig(): ProfileConfig {
-  try {
-    if (fs.existsSync(PROFILES_FILE)) {
-      return JSON.parse(fs.readFileSync(PROFILES_FILE, 'utf-8'));
-    }
-  } catch {
-    // fallback to default
-  }
-  return {
-    autoSwitchEnabled: false,
-    rules: [],
-  };
-}
-
-function saveProfileConfig(cfg: ProfileConfig): void {
-  fs.mkdirSync(path.dirname(PROFILES_FILE), { recursive: true });
-  fs.writeFileSync(PROFILES_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
-}
+const profiles = createProfileStore(PROFILES_FILE, (error) => {
+  console.warn('OmniHID profile config could not load:', error);
+});
 
 async function applyDevicePolling(deviceId: string, rateHz: number): Promise<unknown> {
   if (activeWebHid?.target && activeWebHid.deviceId === deviceId) {
@@ -125,33 +97,32 @@ async function applyDeviceDpi(deviceId: string, dpi: number): Promise<unknown> {
   return JSON.parse(stdout);
 }
 
-async function evaluateAutoSwitch(exeName: string): Promise<void> {
-  const cfg = loadProfileConfig();
-  if (!cfg.autoSwitchEnabled || activeWebHid) return;
-
-  const lower = exeName.toLowerCase();
-  const matched =
-    cfg.rules.find((r) => r.enabled && r.exe.toLowerCase() === lower) ??
-    cfg.rules.find((r) => r.enabled && r.exe.trim() === '*');
-
-  if (!matched || matched.id === lastAppliedRuleId) return;
-  lastAppliedRuleId = matched.id;
-
-  try {
-    if (matched.pollingRateHz) {
-      await applyDevicePolling(matched.deviceId, matched.pollingRateHz);
+const profileScheduler = createProfileScheduler({
+  setPolling: applyDevicePolling,
+  setDpi: applyDeviceDpi,
+  onApplied: ({ rule, exe }) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('omnihid:profile-applied', { ruleId: rule.id, ruleName: rule.name, exe });
     }
-    if (matched.dpi) {
-      await applyDeviceDpi(matched.deviceId, matched.dpi);
-    }
-    mainWindow?.webContents.send('omnihid:profile-applied', {
-      ruleId: matched.id,
-      ruleName: matched.name,
-      exe: exeName,
-    });
-  } catch {
-    // Device may be sleeping or disconnected; ignore silently
-  }
+  },
+  onFailure: (error) => console.warn('OmniHID could not apply profile:', error),
+});
+
+function evaluateAutoSwitch(): void {
+  const exe = currentForegroundExe;
+  const rule = exe ? selectProfile(profiles.get(), exe) : undefined;
+  const device = rule ? lastKnownDevices.find((entry) => entry.id === rule.deviceId) : undefined;
+  const eligible = device && !manuallySetDevices.has(device.id) && (device.status === 'online' || device.status === 'sleeping') &&
+    !(activeWebHid?.target && activeWebHid.deviceId === device.id);
+  void profileScheduler.request(exe && rule && eligible && !isQuitting ? { exe, rule } : null)
+    .catch((error) => console.warn('OmniHID profile scheduler error:', error));
+}
+
+async function applyManualSetting(deviceId: string, apply: () => Promise<unknown>): Promise<unknown> {
+  manuallySetDevices.add(deviceId);
+  profileScheduler.invalidateDevice(deviceId);
+  evaluateAutoSwitch();
+  return apply();
 }
 
 function maybeNotifyLowBattery(devices: LogicalDevice[]): void {
@@ -196,7 +167,13 @@ const runProbe = createProbeQueue(async (handshake) => {
     }
   }
 
+  const priorDevices = lastKnownDevices;
   lastKnownDevices = parsed.logical_devices ?? [];
+  const deviceIds = new Set(lastKnownDevices.map((device) => device.id));
+  for (const device of priorDevices) {
+    if (!deviceIds.has(device.id)) profileScheduler.invalidateDevice(device.id);
+  }
+  evaluateAutoSwitch();
   maybeNotifyLowBattery(lastKnownDevices);
   refreshTrayMenu();
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -246,9 +223,12 @@ function startBackgroundBridges(): void {
       try {
         const evt = JSON.parse(trimmed);
         if (typeof evt.exe === 'string') {
+          if (evt.exe.trim().toLowerCase() !== currentForegroundExe?.trim().toLowerCase()) {
+            manuallySetDevices.clear();
+          }
           currentForegroundExe = evt.exe;
           mainWindow?.webContents.send('omnihid:foreground-app', evt.exe);
-          void evaluateAutoSwitch(evt.exe);
+          evaluateAutoSwitch();
         }
       } catch {
         // ignore malformed line
@@ -400,23 +380,25 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('omnihid:set-polling', async (_evt, deviceId: string, rateHz: number) => {
-    return applyDevicePolling(deviceId, rateHz);
+    return applyManualSetting(deviceId, () => applyDevicePolling(deviceId, rateHz));
   });
 
   ipcMain.handle('omnihid:set-dpi', async (_evt, deviceId: string, dpi: number) => {
-    return applyDeviceDpi(deviceId, dpi);
+    return applyManualSetting(deviceId, () => applyDeviceDpi(deviceId, dpi));
   });
 
   ipcMain.handle('omnihid:get-profiles', async () => {
     return {
-      config: loadProfileConfig(),
+      config: profiles.get(),
       foregroundExe: currentForegroundExe,
     };
   });
 
-  ipcMain.handle('omnihid:save-profiles', async (_evt, cfg: ProfileConfig) => {
-    saveProfileConfig(cfg);
-    lastAppliedRuleId = null;
+  ipcMain.handle('omnihid:save-profiles', async (event, cfg: unknown) => {
+    if (!fromMainWindow(event)) return { ok: false };
+    profiles.save(cfg);
+    manuallySetDevices.clear();
+    evaluateAutoSwitch();
     return { ok: true };
   });
 
@@ -529,6 +511,7 @@ function registerIpcHandlers(): void {
         },
       };
 
+      evaluateAutoSwitch();
       try {
         await contents.loadURL(fallback.url);
         return { ok: activeWebHid?.view === view };
@@ -577,6 +560,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  evaluateAutoSwitch();
   closeActiveWebHidLease();
   if (pollInterval) clearInterval(pollInterval);
   if (hotplugDebounce) clearTimeout(hotplugDebounce);
