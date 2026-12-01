@@ -4,7 +4,7 @@
 
 终结桌面同时挂着 G HUB、Synapse、iCUE、Armoury Crate 外加一堆浏览器网页驱动的割裂体验：
 - **核心高频功能原生接管**：统一系统托盘电量聚合、低电量桌面提醒、DPI/回报率原生控制、按前台进程自动切换外设配置、官方驱动冲突探测。
-- **长尾/复杂设备无缝回退内置 WebHID 容器**：通过独立隔离的 `WebContentsView` 一键打开厂商官方网页驱动，支持按 `VID/PID` 自动静默授权、原生与网页驱动之间的**通道租约交接（Transport Lease Handoff）**，以及内置**只读 WebHID 报文抓包助手**。
+- **长尾/复杂设备无缝回退内置 WebHID 容器**：通过独立隔离的 `WebContentsView` 一键打开厂商官方网页驱动，仅从已发现设备入口向匹配的 `VID/PID`（有序列号时同时匹配序列号）和允许来源授予权限，目录入口仅预览；支持原生与网页驱动之间的**通道租约交接（Transport Lease Handoff）**，以及内置**只读 WebHID 报文抓包助手**。
 
 ---
 
@@ -30,9 +30,11 @@
 
 ### 1. 编译与运行 Rust 硬件探测
 ```powershell
-cargo test --workspace
-cargo run -p omnihid-cli -- validate-db
-cargo run -p omnihid-cli -- probe --handshake
+cargo test --locked --workspace
+cargo build --release --locked -p omnihid-cli
+cargo run --release --locked -p omnihid-cli -- validate-db
+# 已连接受支持的设备时，再运行：
+# cargo run --release --locked -p omnihid-cli -- probe --handshake
 ```
 
 ### 2. 安装并启动桌面端
@@ -48,8 +50,10 @@ pnpm --filter @omnihid/desktop start
 
 ## 安全与法律红线
 - **严禁 OTA / DFU / 固件刷写**：`validate-db` 与声明式引擎均静态阻断包含 Bootloader / 固件擦写语义的指令，防止硬件变砖。
-- **零反作弊风险**：前台进程联动仅调用标准 Win32 只读元数据 API（`GetForegroundWindow` + `QueryFullProcessImageNameW`），不做任何进程注入或输入 Hook。
+- **不使用进程注入或输入 Hook**：前台进程联动仅调用标准 Win32 只读元数据 API（`GetForegroundWindow` + `QueryFullProcessImageNameW`），这不构成对第三方反作弊系统兼容性的保证。
 - **净室协议实现**：不打包或反编译任何厂商闭源客户端二进制文件。
+
+发布前请完成 [Windows 与外设验收清单](./docs/release-checklist.md)。CI 通过不等于已通过真机或安装包验收。
 
 ## 贡献新外设适配
 无需从头写 Rust 代码，按设备协议复杂度选择 Tier 3（10 行 JSON）或 Tier 2（YAML 描述）即可提交适配，详见：[docs/contributing-device.md](./docs/contributing-device.md)。

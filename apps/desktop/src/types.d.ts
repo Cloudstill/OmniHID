@@ -94,6 +94,8 @@ export interface LogicalDevice {
   webhid_fallback: WebHidFallback | null;
   conflict_warning: ConflictWarning | null;
   capabilities: CapabilityManifest;
+  /** Absent on older CLIs: do not assume that readable capabilities are writable. */
+  writable_controls?: { polling_rates_hz: number[]; dpi: boolean };
   snapshot: DeviceSnapshot;
 }
 
@@ -140,18 +142,13 @@ export interface OmniHidApi {
   getWebHidDirectory: () => Promise<WebHidFallback[]>;
   openWebHidView: (opts: {
     deviceId: string;
-    label: string;
-    url: string;
-    allowedOrigins: string[];
-    vid: number;
-    pid: number;
     bounds: { x: number; y: number; width: number; height: number };
   }) => Promise<{ ok: boolean }>;
   resizeWebHidView: (bounds: { x: number; y: number; width: number; height: number }) => Promise<void>;
   closeWebHidView: () => Promise<{ ok: boolean }>;
-  onHotplug: (cb: () => void) => () => void;
+  onProbeUpdated: (cb: (report: ProbeReport) => void) => () => void;
   onSnifferPacket: (cb: (packet: SnifferPacket) => void) => () => void;
-  onForegroundApp: (cb: (exe: string) => void) => () => void;
+  onForegroundApp: (cb: (exe: string | null) => void) => () => void;
   onProfileApplied: (cb: (info: { ruleId: string; ruleName: string; exe: string }) => void) => () => void;
 }
 

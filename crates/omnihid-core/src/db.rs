@@ -8,6 +8,7 @@ use crate::model::{ConflictWarning, DeviceCategory, HidEndpointInfo, WebHidFallb
 
 #[derive(Debug, Clone, Deserialize)]
 struct ConflictsFile {
+    schema_version: u32,
     conflicts: Vec<ConflictRuleRaw>,
 }
 
@@ -31,6 +32,7 @@ pub struct ConflictRule {
 
 #[derive(Debug, Clone, Deserialize)]
 struct WebHidDirectoryFile {
+    schema_version: u32,
     entries: Vec<WebHidEntryRaw>,
 }
 
@@ -79,85 +81,180 @@ pub fn parse_hex_u16(input: &str) -> Option<u16> {
     }
 }
 
+fn parse_u16(field: &str, value: &str) -> Result<u16, String> {
+    parse_hex_u16(value).ok_or_else(|| format!("{field} has invalid u16 value '{value}'"))
+}
+
+fn check_schema(version: u32) -> Result<(), String> {
+    if version == 1 {
+        Ok(())
+    } else {
+        Err(format!("unsupported schema_version {version}; expected 1"))
+    }
+}
+
+fn parse_conflicts(raw: &str) -> Result<Vec<ConflictRule>, String> {
+    let file: ConflictsFile = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    check_schema(file.schema_version)?;
+    file.conflicts
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            if entry.vids.is_empty()
+                || entry.processes.is_empty()
+                || entry.processes.iter().any(|p| p.trim().is_empty())
+            {
+                return Err(format!(
+                    "conflicts[{index}] requires at least one VID and nonempty process names"
+                ));
+            }
+            let vids = entry
+                .vids
+                .iter()
+                .map(|value| parse_u16(&format!("conflicts[{index}].vids"), value))
+                .collect::<Result<_, _>>()?;
+            Ok(ConflictRule {
+                vendor: entry.vendor,
+                vids,
+                driver_name: entry.driver_name,
+                processes: entry.processes,
+                advice: entry.advice,
+            })
+        })
+        .collect()
+}
+
+fn parse_webhid(raw: &str) -> Result<Vec<WebHidDirectoryEntry>, String> {
+    let file: WebHidDirectoryFile = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    check_schema(file.schema_version)?;
+    let mut ids = HashSet::new();
+    file.entries
+        .into_iter()
+        .map(|entry| {
+            let id = entry.id;
+            if id.trim().is_empty() || id.trim() != id || !ids.insert(id.clone()) {
+                return Err(format!("invalid or duplicate WebHID entry ID '{id}'"));
+            }
+            let match_usage_page = entry
+                .match_usage_page
+                .as_deref()
+                .map(|value| parse_u16(&format!("{id}.match_usage_page"), value))
+                .transpose()?;
+            let match_usage = entry
+                .match_usage
+                .as_deref()
+                .map(|value| parse_u16(&format!("{id}.match_usage"), value))
+                .transpose()?;
+            let vids = entry
+                .vids
+                .iter()
+                .map(|value| parse_u16(&format!("{id}.vids"), value))
+                .collect::<Result<Vec<_>, _>>()?;
+            if match_usage.is_some() && match_usage_page.is_none() {
+                return Err(format!("{id}.match_usage requires match_usage_page"));
+            }
+            if vids.is_empty() && match_usage_page.is_none() {
+                return Err(format!("{id} requires a VID or a usage page"));
+            }
+            if entry.allowed_origins.is_empty()
+                || entry
+                    .allowed_origins
+                    .iter()
+                    .any(|origin| origin.trim().is_empty())
+            {
+                return Err(format!("{id} requires nonempty allowed_origins"));
+            }
+            Ok(WebHidDirectoryEntry {
+                id,
+                vendor: entry.vendor,
+                label: entry.label,
+                category: entry.category,
+                match_usage_page,
+                match_usage,
+                vids,
+                url: entry.url,
+                allowed_origins: entry.allowed_origins,
+            })
+        })
+        .collect()
+}
+
+fn read_db_file<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|raw| parse(&raw))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 impl DeviceDatabase {
-    /// Loads conflict rules and Tier 3 WebHID directory from the given `device-db` directory.
-    /// Falls back gracefully to built-in defaults if files are missing.
+    /// Load each file independently, retaining the valid file if its sibling is unavailable.
     pub fn load_from_dir(db_dir: impl AsRef<Path>) -> Self {
+        let (database, _) = Self::load_with_diagnostics(db_dir);
+        database
+    }
+
+    /// Validate using the same typed parser as runtime discovery.
+    pub fn load_with_diagnostics(db_dir: impl AsRef<Path>) -> (Self, Vec<String>) {
         let root = db_dir.as_ref();
         let mut db = Self::default();
-
-        let conflicts_path = root.join("conflicts.json");
-        if let Ok(raw) = fs::read_to_string(&conflicts_path) {
-            if let Ok(parsed) = serde_json::from_str::<ConflictsFile>(&raw) {
-                db.conflict_rules = parsed
-                    .conflicts
-                    .into_iter()
-                    .map(|r| ConflictRule {
-                        vendor: r.vendor,
-                        vids: r.vids.iter().filter_map(|v| parse_hex_u16(v)).collect(),
-                        driver_name: r.driver_name,
-                        processes: r.processes,
-                        advice: r.advice,
-                    })
-                    .collect();
-            }
+        let mut errors = Vec::new();
+        match read_db_file(&root.join("conflicts.json"), parse_conflicts) {
+            Ok(rules) => db.conflict_rules = rules,
+            Err(error) => errors.push(error),
         }
-
-        let vendors_path = root.join("webhid-directory").join("vendors.json");
-        if let Ok(raw) = fs::read_to_string(&vendors_path) {
-            if let Ok(parsed) = serde_json::from_str::<WebHidDirectoryFile>(&raw) {
-                db.webhid_entries = parsed
-                    .entries
-                    .into_iter()
-                    .map(|e| WebHidDirectoryEntry {
-                        id: e.id,
-                        vendor: e.vendor,
-                        label: e.label,
-                        category: e.category,
-                        match_usage_page: e.match_usage_page.as_deref().and_then(parse_hex_u16),
-                        match_usage: e.match_usage.as_deref().and_then(parse_hex_u16),
-                        vids: e.vids.iter().filter_map(|v| parse_hex_u16(v)).collect(),
-                        url: e.url,
-                        allowed_origins: e.allowed_origins,
-                    })
-                    .collect();
-            }
+        match read_db_file(
+            &root.join("webhid-directory").join("vendors.json"),
+            parse_webhid,
+        ) {
+            Ok(entries) => db.webhid_entries = entries,
+            Err(error) => errors.push(error),
         }
-
-        db
+        (db, errors)
     }
 
     pub fn match_webhid(&self, vid: u16, endpoints: &[HidEndpointInfo]) -> Option<WebHidFallback> {
-        // Prefer explicit VID match first
+        let mut best = None;
+        let mut best_rank = None;
         for entry in &self.webhid_entries {
-            if !entry.vids.is_empty() && entry.vids.contains(&vid) {
-                return Some(WebHidFallback {
-                    id: entry.id.clone(),
-                    vendor: entry.vendor.clone(),
-                    label: entry.label.clone(),
-                    url: entry.url.clone(),
-                    allowed_origins: entry.allowed_origins.clone(),
-                });
+            let explicit_vid = !entry.vids.is_empty();
+            if explicit_vid && !entry.vids.contains(&vid) {
+                continue;
             }
-        }
-        // Fallback to UsagePage/Usage match (e.g. VIA 0xFF60 / 0x0061)
-        for entry in &self.webhid_entries {
-            if let Some(up) = entry.match_usage_page {
-                let matched = endpoints.iter().any(|ep| {
-                    ep.usage_page == up && entry.match_usage.map_or(true, |u| ep.usage == u)
-                });
-                if matched {
-                    return Some(WebHidFallback {
-                        id: entry.id.clone(),
-                        vendor: entry.vendor.clone(),
-                        label: entry.label.clone(),
-                        url: entry.url.clone(),
-                        allowed_origins: entry.allowed_origins.clone(),
-                    });
+            let rank = match entry.match_usage_page {
+                Some(page)
+                    if endpoints.iter().any(|endpoint| {
+                        endpoint.vid == vid
+                            && endpoint.usage_page == page
+                            && entry
+                                .match_usage
+                                .map_or(true, |usage| endpoint.usage == usage)
+                    }) =>
+                {
+                    (explicit_vid, true, entry.match_usage.is_some())
                 }
+                None if explicit_vid && entry.match_usage.is_none() => (true, false, false),
+                _ => continue,
+            };
+
+            // Preserve explicit VID precedence, then prefer matching interface evidence.
+            // Equally specific entries do not prove which vendor owns this device.
+            if best_rank.map_or(true, |previous| rank > previous) {
+                best = Some(entry);
+                best_rank = Some(rank);
+            } else if best_rank == Some(rank) {
+                best = None;
             }
         }
-        None
+        best.map(|entry| WebHidFallback {
+            id: entry.id.clone(),
+            vendor: entry.vendor.clone(),
+            label: entry.label.clone(),
+            url: entry.url.clone(),
+            allowed_origins: entry.allowed_origins.clone(),
+        })
     }
 
     pub fn find_conflicts_for_vid(
@@ -234,5 +331,105 @@ pub fn known_vendor_name(vid: u16) -> Option<&'static str> {
         0x05AC => Some("Apple"),
         0x045E => Some("Microsoft"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice(
+        id: &str,
+        vids: &[u16],
+        page: Option<u16>,
+        usage: Option<u16>,
+    ) -> WebHidDirectoryEntry {
+        WebHidDirectoryEntry {
+            id: id.into(),
+            vendor: "Example".into(),
+            label: id.into(),
+            category: DeviceCategory::Mouse,
+            match_usage_page: page,
+            match_usage: usage,
+            vids: vids.to_vec(),
+            url: "https://example.com".into(),
+            allowed_origins: vec!["https://example.com".into()],
+        }
+    }
+
+    fn endpoint(vid: u16, page: u16, usage: u16) -> HidEndpointInfo {
+        HidEndpointInfo {
+            path: "mock://metadata".into(),
+            vid,
+            pid: 0x0100,
+            version_number: 1,
+            usage_page: page,
+            usage,
+            interface_number: None,
+            input_report_len: 0,
+            output_report_len: 0,
+            feature_report_len: 0,
+            manufacturer: None,
+            product: None,
+            serial_number: None,
+        }
+    }
+
+    #[test]
+    fn tied_vid_never_uses_directory_order() {
+        let vid = 0x373E;
+        let mut db = DeviceDatabase {
+            webhid_entries: vec![
+                choice("mchose", &[vid], None, None),
+                choice("lamzu", &[vid], None, None),
+            ],
+            ..DeviceDatabase::default()
+        };
+        assert!(db.match_webhid(vid, &[]).is_none());
+        db.webhid_entries.reverse();
+        assert!(db.match_webhid(vid, &[]).is_none());
+    }
+
+    #[test]
+    fn matching_interface_disambiguates_in_either_order() {
+        let vid = 0x373E;
+        let ep = endpoint(vid, 0xff60, 0x61);
+        let mut db = DeviceDatabase {
+            webhid_entries: vec![
+                choice("vendor-only", &[vid], None, None),
+                choice("specific-interface", &[vid], Some(0xff60), Some(0x61)),
+                choice("general-page", &[vid], Some(0xff60), None),
+                choice("global-via", &[], Some(0xff60), Some(0x61)),
+            ],
+            ..DeviceDatabase::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                db.match_webhid(vid, std::slice::from_ref(&ep)).unwrap().id,
+                "specific-interface"
+            );
+            db.webhid_entries.reverse();
+        }
+    }
+
+    #[test]
+    fn a_vid_scoped_interface_rule_is_not_a_global_fallback() {
+        let via = endpoint(0xABCD, 0xff60, 0x61);
+        let db = DeviceDatabase {
+            webhid_entries: vec![
+                choice("scoped", &[0x1234], Some(0xff60), Some(0x61)),
+                choice("standard-via", &[], Some(0xff60), Some(0x61)),
+            ],
+            ..DeviceDatabase::default()
+        };
+        assert_eq!(
+            db.match_webhid(via.vid, std::slice::from_ref(&via))
+                .unwrap()
+                .id,
+            "standard-via"
+        );
+        assert!(db
+            .match_webhid(0x1234, &[endpoint(0x1234, 0xff60, 0x62)])
+            .is_none());
     }
 }

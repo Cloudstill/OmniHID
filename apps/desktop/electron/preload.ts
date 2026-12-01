@@ -15,18 +15,18 @@ contextBridge.exposeInMainWorld('omnihid', {
   openWebHidView: (opts: unknown) => ipcRenderer.invoke('omnihid:open-webhid', opts),
   resizeWebHidView: (bounds: unknown) => ipcRenderer.invoke('omnihid:resize-webhid', bounds),
   closeWebHidView: () => ipcRenderer.invoke('omnihid:close-webhid'),
-  onHotplug: (cb: () => void) => {
-    const listener = () => cb();
-    ipcRenderer.on('omnihid:hotplug', listener);
-    return () => ipcRenderer.removeListener('omnihid:hotplug', listener);
+  onProbeUpdated: (cb: (report: unknown) => void) => {
+    const listener = (_evt: unknown, report: unknown) => cb(report);
+    ipcRenderer.on('omnihid:probe-updated', listener);
+    return () => ipcRenderer.removeListener('omnihid:probe-updated', listener);
   },
   onSnifferPacket: (cb: (packet: unknown) => void) => {
     const listener = (_evt: unknown, packet: unknown) => cb(packet);
     ipcRenderer.on('omnihid:sniffer-packet', listener);
     return () => ipcRenderer.removeListener('omnihid:sniffer-packet', listener);
   },
-  onForegroundApp: (cb: (exe: string) => void) => {
-    const listener = (_evt: unknown, exe: string) => cb(exe);
+  onForegroundApp: (cb: (exe: string | null) => void) => {
+    const listener = (_evt: unknown, exe: string | null) => cb(exe);
     ipcRenderer.on('omnihid:foreground-app', listener);
     return () => ipcRenderer.removeListener('omnihid:foreground-app', listener);
   },
