@@ -2,11 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import type {
   LogicalDevice,
   ProbeReport,
-  ProfileConfig,
-  ProfileRule,
   SnifferPacket,
   WebHidFallback,
 } from './types';
+import { ProfilePanel } from './ProfilePanel';
 
 function hex4(n: number): string {
   return `0x${n.toString(16).toUpperCase().padStart(4, '0')}`;
@@ -63,19 +62,9 @@ export function App() {
   const [snifferOn, setSnifferOn] = useState(false);
   const [snifferDrawerOpen, setSnifferDrawerOpen] = useState(false);
   const [packets, setPackets] = useState<SnifferPacket[]>([]);
-
-  // Auto-profile switching state
-  const [profileConfig, setProfileConfig] = useState<ProfileConfig>({
-    autoSwitchEnabled: false,
-    rules: [],
-  });
-  const [profileSaving, setProfileSaving] = useState(false);
-  const profileSaveInFlight = useRef(false);
-  const [foregroundExe, setForegroundExe] = useState<string | null>(null);
-  const [newRuleName, setNewRuleName] = useState('FPS 游戏模式');
-  const [newRuleExe, setNewRuleExe] = useState('cs2.exe');
-  const [newRulePolling, setNewRulePolling] = useState<number>(4000);
-  const [newRuleDpi, setNewRuleDpi] = useState<number>(1600);
+  const [savedDraftPath, setSavedDraftPath] = useState('');
+  const [draftError, setDraftError] = useState('');
+  const mixedDevices = packets.some((pkt) => pkt.vid !== packets[0].vid || pkt.pid !== packets[0].pid);
 
   const webHidHostRef = useRef<HTMLDivElement | null>(null);
   const webHidRequest = useRef(0);
@@ -101,19 +90,8 @@ export function App() {
     const unsubProbe = window.omnihid?.onProbeUpdated(setReport);
     void refreshDevices(true);
     window.omnihid?.getWebHidDirectory().then(setDirectory).catch(() => {});
-    window.omnihid
-      ?.getProfiles()
-      .then((res) => {
-        setProfileConfig(res.config);
-        setForegroundExe(res.foregroundExe);
-      })
-      .catch(() => {});
-
     const unsubSniffer = window.omnihid?.onSnifferPacket((pkt) => {
       setPackets((prev) => [pkt, ...prev].slice(0, 120));
-    });
-    const unsubApp = window.omnihid?.onForegroundApp((exe) => {
-      setForegroundExe(exe);
     });
     const unsubApplied = window.omnihid?.onProfileApplied((info) => {
       showToast(`已自动切换场景：${info.ruleName} (${info.exe})`);
@@ -121,7 +99,6 @@ export function App() {
     return () => {
       unsubProbe?.();
       unsubSniffer?.();
-      unsubApp?.();
       unsubApplied?.();
     };
   }, []);
@@ -153,11 +130,16 @@ export function App() {
   const selected: LogicalDevice | undefined =
     allDevices.find((d) => d.id === selectedId) ?? realDevices[0] ?? allDevices[0];
 
+  const mouse = selected?.capabilities.mouse;
+  const writable = selected?.writable_controls;
+  const ready = selected?.status === 'online' || selected?.status === 'sleeping';
+  const supportedDpi = (value: number) => !!mouse && !!writable?.dpi && value >= mouse.dpi_min &&
+    value <= mouse.dpi_max && mouse.dpi_step > 0 && (value - mouse.dpi_min) % mouse.dpi_step === 0;
+
   useEffect(() => {
-    if (selected?.snapshot.mouse?.current_dpi) {
-      setDpiDraft(selected.snapshot.mouse.current_dpi);
-    }
-  }, [selected?.id, selected?.snapshot.mouse?.current_dpi]);
+    const current = selected?.snapshot.mouse?.current_dpi;
+    setDpiDraft(current && supportedDpi(current) ? current : supportedDpi(1600) ? 1600 : mouse?.dpi_min ?? 0);
+  }, [selected?.id, selected?.snapshot.mouse?.current_dpi, mouse?.dpi_min, mouse?.dpi_max, mouse?.dpi_step, writable?.dpi]);
 
   const handleOpenWebHid = (entry: {
     deviceId: string;
@@ -232,64 +214,27 @@ export function App() {
     }
   };
 
-  const handleCopyYamlDraft = async () => {
-    const yaml = buildYamlDraftFromPackets(packets);
-    await navigator.clipboard.writeText(yaml);
-    showToast('已复制 Declarative YAML 协议草稿到剪贴板');
-  };
-
-  const handleSaveYamlDraft = async () => {
-    if (!window.omnihid) return;
-    const yaml = buildYamlDraftFromPackets(packets);
-    const first = packets[0];
-    const name = first ? `captured-${first.vid.toString(16)}-${first.pid.toString(16)}.yaml` : 'captured-draft.yaml';
-    const res = await window.omnihid.saveYamlDraft(name, yaml);
-    showToast(`已保存草稿至 ${res.path}`);
-  };
-
-  const persistProfiles = async (next: ProfileConfig): Promise<boolean> => {
-    if (!window.omnihid || profileSaveInFlight.current) return false;
-    profileSaveInFlight.current = true;
-    setProfileSaving(true);
+  const exportDraft = async (action: 'copy' | 'save') => {
+    setDraftError('');
+    if (!packets.length || mixedDevices) return;
     try {
-      const result = await window.omnihid.saveProfiles(next);
-      if (!result.ok) throw new Error('设置未保存');
-      setProfileConfig(next);
-      return true;
+      const yaml = buildYamlDraftFromPackets(packets);
+      if (action === 'copy') {
+        await navigator.clipboard.writeText(yaml);
+        showToast('已复制 Declarative YAML 协议草稿到剪贴板');
+      } else {
+        const api = window.omnihid;
+        if (!api) throw new Error('请使用桌面应用');
+        const first = packets[0];
+        const name = first ? `captured-${first.vid.toString(16)}-${first.pid.toString(16)}.yaml` : 'captured-draft.yaml';
+        const res = await api.saveYamlDraft(name, yaml);
+        if (!res.ok) throw new Error('未写入草稿');
+        setSavedDraftPath(res.path);
+        showToast('草稿已保存');
+      }
     } catch (err) {
-      showToast(`保存联动规则失败：${err instanceof Error ? err.message : String(err)}`);
-      return false;
-    } finally {
-      profileSaveInFlight.current = false;
-      setProfileSaving(false);
+      setDraftError(`${action === 'copy' ? '复制' : '保存'}草稿失败：${err instanceof Error ? err.message : String(err)}`);
     }
-  };
-
-  const handleAddRule = async () => {
-    if (!selected) return;
-    const exe = newRuleExe.trim() || '*';
-    const rule: ProfileRule = {
-      id: `rule-${crypto.randomUUID()}`,
-      name: newRuleName.trim() || exe,
-      exe,
-      deviceId: selected.id,
-      pollingRateHz: newRulePolling,
-      dpi: newRuleDpi,
-      enabled: true,
-    };
-    if (await persistProfiles({
-      ...profileConfig,
-      rules: [...profileConfig.rules, rule],
-    })) {
-      showToast(`已添加联动规则：${rule.exe} -> ${rule.pollingRateHz}Hz / ${rule.dpi} DPI`);
-    }
-  };
-
-  const handleDeleteRule = async (id: string) => {
-    await persistProfiles({
-      ...profileConfig,
-      rules: profileConfig.rules.filter((r) => r.id !== id),
-    });
   };
 
   const renderDeviceCard = (dev: LogicalDevice) => (
@@ -339,6 +284,7 @@ export function App() {
           </button>
           <button
             className={`btn ${activeTab === 'profiles' ? 'primary' : ''}`}
+            aria-pressed={activeTab === 'profiles'}
             onClick={() => {
               if (activeTab === 'webhid') handleCloseWebHid('profiles');
               else setActiveTab('profiles');
@@ -396,7 +342,7 @@ export function App() {
             </strong>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            {toast && <span className="toast-pill">{toast}</span>}
+            {toast && <span role="status" className="toast-pill">{toast}</span>}
             {activeTab === 'webhid' && (
               <>
                 <button
@@ -453,23 +399,28 @@ export function App() {
                     <div style={{ display: 'flex', gap: 6 }}>
                       <button
                         className="btn"
-                        disabled={packets.length === 0}
-                        onClick={() => void handleCopyYamlDraft()}
+                        disabled={packets.length === 0 || mixedDevices}
+                        onClick={() => void exportDraft('copy')}
                       >
                         复制 YAML
                       </button>
                       <button
                         className="btn primary"
-                        disabled={packets.length === 0}
-                        onClick={() => void handleSaveYamlDraft()}
+                        disabled={packets.length === 0 || mixedDevices}
+                        onClick={() => void exportDraft('save')}
                       >
-                        保存到 device-db
+                        保存草稿
                       </button>
-                      <button className="btn" onClick={() => setPackets([])}>
+                      <button className="btn" onClick={() => { setPackets([]); setDraftError(''); }}>
                         清空
                       </button>
                     </div>
                   </div>
+                  {mixedDevices && <div className="draft-note" role="alert">含有不同型号的报文，无法合成单个设备草稿。请清空后只录制一个设备。</div>}
+                  {draftError && <div className="draft-note" role="alert">{draftError}</div>}
+                  {savedDraftPath && <label className="draft-note">最近保存的草稿
+                    <input className="input" readOnly value={savedDraftPath} onFocus={(e) => e.currentTarget.select()} />
+                  </label>}
                   <div className="sniffer-list">
                     {packets.length === 0 ? (
                       <div style={{ padding: 12, color: 'var(--muted)' }}>
@@ -490,97 +441,9 @@ export function App() {
             </div>
           )}
 
-          {activeTab === 'profiles' && (
-            <>
-              <div className="panel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <h2 style={{ marginBottom: 4 }}>自动场景切换总开关</h2>
-                  <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                    当前检测到的前台进程：<code>{foregroundExe ?? '监听中...'}</code>（纯 Win32 只读查询，无游戏注入）
-                  </div>
-                </div>
-                <button
-                  className={`btn ${profileConfig.autoSwitchEnabled ? 'primary' : ''}`}
-                  disabled={profileSaving}
-                  onClick={() =>
-                    void persistProfiles({
-                      ...profileConfig,
-                      autoSwitchEnabled: !profileConfig.autoSwitchEnabled,
-                    })
-                  }
-                >
-                  {profileConfig.autoSwitchEnabled ? '已开启自动切换' : '已关闭（点击启用）'}
-                </button>
-              </div>
-
-              <div className="panel">
-                <h2>新增联动规则（绑定当前选中设备：{selected?.name ?? '无'}）</h2>
-                <div className="form-row">
-                  <input
-                    className="input"
-                    value={newRuleName}
-                    onChange={(e) => setNewRuleName(e.target.value)}
-                    placeholder="规则名称（如 FPS 游戏模式）"
-                  />
-                  <input
-                    className="input"
-                    value={newRuleExe}
-                    onChange={(e) => setNewRuleExe(e.target.value)}
-                    placeholder="进程名（如 cs2.exe 或 * 表示桌面默认）"
-                  />
-                  <select
-                    className="input"
-                    value={newRulePolling}
-                    onChange={(e) => setNewRulePolling(Number(e.target.value))}
-                  >
-                    {[125, 250, 500, 1000, 2000, 4000, 8000].map((hz) => (
-                      <option key={hz} value={hz}>
-                        {hz} Hz
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    className="input"
-                    type="number"
-                    step={50}
-                    min={100}
-                    max={26000}
-                    value={newRuleDpi}
-                    onChange={(e) => setNewRuleDpi(Number(e.target.value))}
-                    placeholder="DPI"
-                  />
-                  <button className="btn primary" onClick={() => void handleAddRule()} disabled={!selected || profileSaving}>
-                    添加规则
-                  </button>
-                </div>
-              </div>
-
-              <div className="panel">
-                <h2>已配置规则 ({profileConfig.rules.length})</h2>
-                {profileConfig.rules.length === 0 ? (
-                  <div style={{ color: 'var(--muted)' }}>
-                    暂无规则。你可以添加一条 <code>cs2.exe → 4000 Hz</code> 与一条 <code>* → 1000 Hz</code>（桌面省电默认）。
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {profileConfig.rules.map((r) => (
-                      <div key={r.id} className="rule-row">
-                        <div>
-                          <strong>{r.name}</strong> · <code>{r.exe}</code>
-                          <div style={{ color: 'var(--muted)', fontSize: 12 }}>
-                            目标设备：{r.deviceId} · {r.pollingRateHz ?? '-'} Hz · {r.dpi ?? '-'} DPI
-                          </div>
-                        </div>
-                        <button className="btn" disabled={profileSaving} onClick={() => void handleDeleteRule(r.id)}>
-                          删除
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
+          <div hidden={activeTab !== 'profiles'}>
+            <ProfilePanel selected={selected} devices={allDevices} />
+          </div>
 
           {activeTab === 'directory' && (
             <div className="grid-2">
@@ -649,13 +512,17 @@ export function App() {
               {selected.capabilities.mouse && (
                 <div className="panel">
                   <h2>原生鼠标控制（Capability HAL）</h2>
-                  {selected.capabilities.mouse.polling_rates_hz.length > 0 && (
+                  {(!ready || !writable || (!writable.dpi && !writable.polling_rates_hz.length)) && (
+                    <p className="native-readonly">{!ready ? '设备当前不可写，请检查连接或驱动占用状态。' :
+                      !writable ? '当前核心未提供可写设置。请更新 OmniHID 核心后再调整参数。' : '此设备目前只支持读取状态，不会下发参数。'}</p>
+                  )}
+                  {ready && !!writable?.polling_rates_hz.length && (
                     <div style={{ marginBottom: 16 }}>
                       <div className="stat-label" style={{ marginBottom: 8 }}>
                         回报率（Polling Rate）
                       </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                        {selected.capabilities.mouse.polling_rates_hz.map((hz) => {
+                        {writable.polling_rates_hz.map((hz) => {
                           const active = selected.snapshot.mouse?.polling_rate_hz === hz;
                           return (
                             <button
@@ -671,30 +538,31 @@ export function App() {
                     </div>
                   )}
 
-                  <div>
+                  {ready && writable?.dpi && <div>
                     <div className="stat-label" style={{ marginBottom: 8 }}>
                       DPI 灵敏度：<strong>{dpiDraft} DPI</strong>（范围 {selected.capabilities.mouse.dpi_min} – {selected.capabilities.mouse.dpi_max}）
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                       <input
                         type="range"
+                        aria-label="DPI 灵敏度"
                         style={{ flex: 1, minWidth: 200 }}
                         min={selected.capabilities.mouse.dpi_min}
-                        max={Math.min(selected.capabilities.mouse.dpi_max, 6400)}
+                        max={selected.capabilities.mouse.dpi_max}
                         step={selected.capabilities.mouse.dpi_step}
                         value={dpiDraft}
                         onChange={(e) => setDpiDraft(Number(e.target.value))}
                       />
-                      <button className="btn primary" onClick={() => void handleSetDpi(selected.id, dpiDraft)}>
+                      <button className="btn primary" disabled={!supportedDpi(dpiDraft)} onClick={() => void handleSetDpi(selected.id, dpiDraft)}>
                         应用 DPI
                       </button>
-                      {[400, 800, 1600, 3200].map((preset) => (
+                      {[400, 800, 1600, 3200].filter(supportedDpi).map((preset) => (
                         <button key={preset} className="btn" onClick={() => void handleSetDpi(selected.id, preset)}>
                           {preset}
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </div>}
                 </div>
               )}
 
