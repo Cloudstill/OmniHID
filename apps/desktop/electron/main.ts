@@ -10,20 +10,32 @@ import {
   WebContentsView,
 } from 'electron';
 import { execFile, spawn, ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
 import { createProbeQueue } from './probe-queue';
+import {
+  httpsOrigin, isAllowedWebHidOrigin, pickWebHidDeviceId, WebHidTarget,
+} from './webhid-policy';
+import type { LogicalDevice, ProbeReport, WebHidFallback } from '../src/types';
 
 const execFileAsync = promisify(execFile);
 
+async function trackNativeOperation<T>(run: () => Promise<T>): Promise<T> {
+  nativeOperations++;
+  try {
+    return await run();
+  } finally {
+    nativeOperations--;
+  }
+}
+
 interface ActiveWebHidLease {
   deviceId: string;
-  vid: number;
-  pid: number;
-  url: string;
-  allowedOrigins: string[];
+  target: WebHidTarget | null;
   view: WebContentsView;
+  cleanup: () => void;
 }
 
 interface ProfileRule {
@@ -48,7 +60,8 @@ let appWatchProc: ChildProcess | null = null;
 let pollInterval: NodeJS.Timeout | null = null;
 let hotplugDebounce: NodeJS.Timeout | null = null;
 let activeWebHid: ActiveWebHidLease | null = null;
-let lastKnownDevices: any[] = [];
+let nativeOperations = 0;
+let lastKnownDevices: LogicalDevice[] = [];
 let currentForegroundExe: string | null = null;
 let lastAppliedRuleId: string | null = null;
 let snifferEnabled = false;
@@ -86,29 +99,29 @@ function saveProfileConfig(cfg: ProfileConfig): void {
   fs.writeFileSync(PROFILES_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
 }
 
-async function applyDevicePolling(deviceId: string, rateHz: number): Promise<any> {
-  if (activeWebHid && activeWebHid.deviceId === deviceId) {
+async function applyDevicePolling(deviceId: string, rateHz: number): Promise<unknown> {
+  if (activeWebHid?.target && activeWebHid.deviceId === deviceId) {
     throw new Error('设备当前由 WebHID 容器接管，请先关闭网页驱动标签页');
   }
   const cli = resolveCliBinary();
-  const { stdout } = await execFileAsync(
+  const { stdout } = await trackNativeOperation(() => execFileAsync(
     cli,
     ['--db-dir', DB_DIR, 'set-polling', '--device-id', deviceId, '--rate', String(rateHz)],
     { cwd: REPO_ROOT, timeout: 5000 }
-  );
+  ));
   return JSON.parse(stdout);
 }
 
-async function applyDeviceDpi(deviceId: string, dpi: number): Promise<any> {
-  if (activeWebHid && activeWebHid.deviceId === deviceId) {
+async function applyDeviceDpi(deviceId: string, dpi: number): Promise<unknown> {
+  if (activeWebHid?.target && activeWebHid.deviceId === deviceId) {
     throw new Error('设备当前由 WebHID 容器接管，请先关闭网页驱动标签页');
   }
   const cli = resolveCliBinary();
-  const { stdout } = await execFileAsync(
+  const { stdout } = await trackNativeOperation(() => execFileAsync(
     cli,
     ['--db-dir', DB_DIR, 'set-dpi', '--device-id', deviceId, '--dpi', String(dpi)],
     { cwd: REPO_ROOT, timeout: 5000 }
-  );
+  ));
   return JSON.parse(stdout);
 }
 
@@ -141,7 +154,7 @@ async function evaluateAutoSwitch(exeName: string): Promise<void> {
   }
 }
 
-function maybeNotifyLowBattery(devices: any[]): void {
+function maybeNotifyLowBattery(devices: LogicalDevice[]): void {
   const now = Date.now();
   for (const dev of devices) {
     const bat = dev.snapshot?.battery;
@@ -164,18 +177,18 @@ function maybeNotifyLowBattery(devices: any[]): void {
 const runProbe = createProbeQueue(async (handshake) => {
   const cli = resolveCliBinary();
   const args = ['--db-dir', DB_DIR, 'probe', '--json'];
-  if (handshake && !activeWebHid) {
-    args.push('--handshake');
-  }
+  const mayHandshake = handshake && !activeWebHid?.target;
+  if (mayHandshake) args.push('--handshake');
 
-  const { stdout } = await execFileAsync(cli, args, {
+  const probe = () => execFileAsync(cli, args, {
     cwd: REPO_ROOT,
     timeout: 8000,
     maxBuffer: 4 * 1024 * 1024,
   });
-  const parsed = JSON.parse(stdout);
+  const { stdout } = await (mayHandshake ? trackNativeOperation(probe) : probe());
+  const parsed: ProbeReport = JSON.parse(stdout);
 
-  if (activeWebHid && Array.isArray(parsed.logical_devices)) {
+  if (activeWebHid?.target && Array.isArray(parsed.logical_devices)) {
     for (const dev of parsed.logical_devices) {
       if (dev.id === activeWebHid.deviceId) {
         dev.status = 'leased_webhid';
@@ -245,25 +258,27 @@ function startBackgroundBridges(): void {
 
   // 3. Gentle 60s background battery refresh (skipped when WebHID lease is active)
   pollInterval = setInterval(() => {
-    if (!activeWebHid) void runProbe(true).catch(() => {});
+    if (!activeWebHid?.target) void runProbe(true).catch(() => {});
   }, 60_000);
 }
 
 function closeActiveWebHidLease(): void {
   if (!activeWebHid) return;
+  const lease = activeWebHid;
+  activeWebHid = null;
+  lease.cleanup();
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
-      mainWindow.contentView.removeChildView(activeWebHid.view);
+      mainWindow.contentView.removeChildView(lease.view);
     } catch {
       // ignore
     }
   }
   try {
-    activeWebHid.view.webContents.close();
+    lease.view.webContents.close();
   } catch {
     // ignore
   }
-  activeWebHid = null;
 }
 
 function createMainWindow(): void {
@@ -351,8 +366,7 @@ function refreshTrayMenu(): void {
 
   tray.setContextMenu(menu);
   const batterySummary = realDevices
-    .filter((d) => d.snapshot?.battery)
-    .map((d) => `${d.name}: ${d.snapshot.battery.level_percent}%`)
+    .flatMap((d) => d.snapshot.battery ? [`${d.name}: ${d.snapshot.battery.level_percent}%`] : [])
     .join('\n');
   tray.setToolTip(
     batterySummary ? `OmniHID\n${batterySummary}` : `OmniHID (${realDevices.length} 件外设)`
@@ -367,6 +381,17 @@ function createTray(): void {
   tray = new Tray(icon);
   tray.on('double-click', () => createMainWindow());
   refreshTrayMenu();
+}
+
+function readWebHidDirectory(): WebHidFallback[] {
+  const file = path.join(DB_DIR, 'webhid-directory', 'vendors.json');
+  if (!fs.existsSync(file)) return [];
+  return JSON.parse(fs.readFileSync(file, 'utf-8')).entries ?? [];
+}
+
+function fromMainWindow(event: Electron.IpcMainInvokeEvent): boolean {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() &&
+    event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame);
 }
 
 function registerIpcHandlers(): void {
@@ -409,71 +434,80 @@ function registerIpcHandlers(): void {
     return { enabled: snifferEnabled };
   });
 
-  ipcMain.on('omnihid:sniffer-packet', (_evt, packet) => {
-    if (!snifferEnabled) return;
+  ipcMain.on('omnihid:sniffer-packet', (event, packet) => {
+    if (!snifferEnabled || !activeWebHid || event.sender !== activeWebHid.view.webContents ||
+        event.senderFrame !== event.sender.mainFrame) return;
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('omnihid:sniffer-packet', packet);
     }
   });
 
-  ipcMain.handle('omnihid:webhid-directory', async () => {
-    const file = path.join(DB_DIR, 'webhid-directory', 'vendors.json');
-    if (!fs.existsSync(file)) return [];
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    return parsed.entries ?? [];
-  });
+  ipcMain.handle('omnihid:webhid-directory', () => readWebHidDirectory());
 
   ipcMain.handle(
     'omnihid:open-webhid',
-    async (
-      _evt,
-      opts: {
-        deviceId: string;
-        label: string;
-        url: string;
-        allowedOrigins: string[];
-        vid: number;
-        pid: number;
-        bounds: { x: number; y: number; width: number; height: number };
-      }
-    ) => {
-      if (!mainWindow || mainWindow.isDestroyed()) {
-        return { ok: false };
-      }
+    async (event, opts: {
+      deviceId: string;
+      bounds: { x: number; y: number; width: number; height: number };
+    }) => {
+      if (!fromMainWindow(event) || !mainWindow) return { ok: false };
 
+      // URL, origin policy and device identity come from the main-process inventory, not IPC.
+      const inventoryDevice = lastKnownDevices.find((device) => device.id === opts.deviceId);
+      const fallback = opts.deviceId.startsWith('dir-')
+        ? readWebHidDirectory().find((entry) => `dir-${entry.id}` === opts.deviceId)
+        : inventoryDevice?.webhid_fallback;
+      if (!fallback) throw new Error('未找到该设备的网页驱动');
+      const allowed = new Set(fallback.allowed_origins.map(httpsOrigin)
+        .filter((origin): origin is string => origin !== null));
+      if (!isAllowedWebHidOrigin(fallback.url, allowed)) throw new Error('网页驱动地址不在允许范围');
+
+      const target: WebHidTarget | null = inventoryDevice ? {
+        vid: inventoryDevice.vid,
+        pid: inventoryDevice.pid,
+        serial: inventoryDevice.serial_number ?? undefined,
+      } : null;
+      if (target && nativeOperations > 0) throw new Error('设备正在同步，请稍后重试');
       closeActiveWebHidLease();
 
-      const partition = `persist:webhid-${opts.vid.toString(16)}`;
-      const ses = session.fromPartition(partition);
-
-      ses.setDevicePermissionHandler((details) => {
-        if (details.deviceType !== 'hid') return false;
-        const originAllowed =
-          opts.allowedOrigins.length === 0 ||
-          opts.allowedOrigins.some((orig) => details.origin.startsWith(orig));
-        if (!originAllowed) return false;
-        if (opts.vid > 0 && details.device.vendorId !== opts.vid) return false;
-        return true;
-      });
-
-      ses.removeAllListeners('select-hid-device');
-      ses.on('select-hid-device', (event, details, callback) => {
-        event.preventDefault();
-        const exact = details.deviceList.find(
-          (d) => d.vendorId === opts.vid && (opts.pid === 0 || d.productId === opts.pid)
-        );
-        const byVendor = details.deviceList.find((d) => d.vendorId === opts.vid);
-        const chosen = exact ?? byVendor ?? details.deviceList[0];
-        callback(chosen ? chosen.deviceId : '');
-      });
-
+      // A separate in-memory session for each paired view confines Electron's built-in
+      // per-origin HID grants (including devices with no serial number) to this lease.
+      const ses = session.fromPartition(target ? `webhid-${randomUUID()}` : 'webhid-preview');
       const view = new WebContentsView({
         webPreferences: {
           session: ses,
           preload: path.join(__dirname, 'webhid-sniffer-preload.js'),
+          sandbox: true,
           contextIsolation: true,
           nodeIntegration: false,
         },
+      });
+
+      const contents = view.webContents;
+      const isActive = () => activeWebHid?.view === view && !contents.isDestroyed();
+      const originAllowed = (url: string) => isAllowedWebHidOrigin(url, allowed);
+      ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+      ses.setPermissionCheckHandler((wc, permission, origin, details) =>
+        isActive() && target !== null && wc === contents && details.isMainFrame &&
+        permission === 'hid' && originAllowed(origin));
+      const select = (
+        chooserEvent: Electron.Event, details: Electron.SelectHidDeviceDetails,
+        callback: (deviceId?: string) => void,
+      ) => {
+        chooserEvent.preventDefault();
+        const selectedId = isActive() && details.frame === contents.mainFrame &&
+          Boolean(details.frame && originAllowed(details.frame.url))
+          ? pickWebHidDeviceId(details.deviceList, target)
+          : undefined;
+        callback(selectedId);
+      };
+      ses.on('select-hid-device', select);
+      contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      contents.on('will-navigate', (navigationEvent, url) => {
+        if (!originAllowed(url)) navigationEvent.preventDefault();
+      });
+      contents.on('will-redirect', (navigationEvent, url, _isInPlace, isMainFrame) => {
+        if (isMainFrame && !originAllowed(url)) navigationEvent.preventDefault();
       });
 
       mainWindow.contentView.addChildView(view);
@@ -486,15 +520,17 @@ function registerIpcHandlers(): void {
 
       activeWebHid = {
         deviceId: opts.deviceId,
-        vid: opts.vid,
-        pid: opts.pid,
-        url: opts.url,
-        allowedOrigins: opts.allowedOrigins,
+        target,
         view,
+        cleanup: () => {
+          ses.off('select-hid-device', select);
+          // A closed view must no longer accept permission checks.
+          ses.setPermissionCheckHandler(() => false);
+        },
       };
 
       try {
-        await view.webContents.loadURL(opts.url);
+        await contents.loadURL(fallback.url);
         return { ok: activeWebHid?.view === view };
       } catch (error) {
         if (activeWebHid?.view === view) {
@@ -508,8 +544,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'omnihid:resize-webhid',
-    async (_evt, bounds: { x: number; y: number; width: number; height: number }) => {
-      if (!activeWebHid) return;
+    async (event, bounds: { x: number; y: number; width: number; height: number }) => {
+      if (!fromMainWindow(event) || !activeWebHid) return;
       activeWebHid.view.setBounds({
         x: Math.round(bounds.x),
         y: Math.round(bounds.y),
@@ -519,7 +555,8 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('omnihid:close-webhid', async () => {
+  ipcMain.handle('omnihid:close-webhid', async (event) => {
+    if (!fromMainWindow(event)) return { ok: false };
     closeActiveWebHidLease();
     void runProbe(false, true).catch(() => {});
     return { ok: true };

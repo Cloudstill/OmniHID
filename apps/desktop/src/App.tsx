@@ -160,10 +160,6 @@ export function App() {
   const handleOpenWebHid = (entry: {
     deviceId: string;
     label: string;
-    url: string;
-    allowedOrigins: string[];
-    vid: number;
-    pid: number;
   }) => {
     const api = window.omnihid;
     if (!api) return;
@@ -176,7 +172,7 @@ export function App() {
         const rect = webHidHostRef.current?.getBoundingClientRect();
         if (!rect) throw new Error('网页驱动容器未就绪');
         const result = await api.openWebHidView({
-          ...entry,
+          deviceId: entry.deviceId,
           bounds: {
             x: rect.left,
             y: rect.top,
@@ -407,10 +403,6 @@ export function App() {
                   void handleOpenWebHid({
                     deviceId: selected.id,
                     label: selected.webhid_fallback!.label,
-                    url: selected.webhid_fallback!.url,
-                    allowedOrigins: selected.webhid_fallback!.allowed_origins,
-                    vid: selected.vid,
-                    pid: selected.pid,
                   })
                 }
               >
@@ -586,14 +578,10 @@ export function App() {
                       void handleOpenWebHid({
                         deviceId: `dir-${entry.id}`,
                         label: entry.label,
-                        url: entry.url,
-                        allowedOrigins: entry.allowed_origins,
-                        vid: 0,
-                        pid: 0,
                       })
                     }
                   >
-                    在内置容器中打开
+                    预览网页驱动（不授权设备）
                   </button>
                 </div>
               ))}

@@ -140,11 +140,6 @@ export interface OmniHidApi {
   getWebHidDirectory: () => Promise<WebHidFallback[]>;
   openWebHidView: (opts: {
     deviceId: string;
-    label: string;
-    url: string;
-    allowedOrigins: string[];
-    vid: number;
-    pid: number;
     bounds: { x: number; y: number; width: number; height: number };
   }) => Promise<{ ok: boolean }>;
   resizeWebHidView: (bounds: { x: number; y: number; width: number; height: number }) => Promise<void>;
