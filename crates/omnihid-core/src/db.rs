@@ -8,6 +8,7 @@ use crate::model::{ConflictWarning, DeviceCategory, HidEndpointInfo, WebHidFallb
 
 #[derive(Debug, Clone, Deserialize)]
 struct ConflictsFile {
+    schema_version: u32,
     conflicts: Vec<ConflictRuleRaw>,
 }
 
@@ -31,6 +32,7 @@ pub struct ConflictRule {
 
 #[derive(Debug, Clone, Deserialize)]
 struct WebHidDirectoryFile {
+    schema_version: u32,
     entries: Vec<WebHidEntryRaw>,
 }
 
@@ -79,52 +81,138 @@ pub fn parse_hex_u16(input: &str) -> Option<u16> {
     }
 }
 
+fn parse_u16(field: &str, value: &str) -> Result<u16, String> {
+    parse_hex_u16(value).ok_or_else(|| format!("{field} has invalid u16 value '{value}'"))
+}
+
+fn check_schema(version: u32) -> Result<(), String> {
+    if version == 1 {
+        Ok(())
+    } else {
+        Err(format!("unsupported schema_version {version}; expected 1"))
+    }
+}
+
+fn parse_conflicts(raw: &str) -> Result<Vec<ConflictRule>, String> {
+    let file: ConflictsFile = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    check_schema(file.schema_version)?;
+    file.conflicts
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            if entry.vids.is_empty()
+                || entry.processes.is_empty()
+                || entry.processes.iter().any(|p| p.trim().is_empty())
+            {
+                return Err(format!(
+                    "conflicts[{index}] requires at least one VID and nonempty process names"
+                ));
+            }
+            let vids = entry
+                .vids
+                .iter()
+                .map(|value| parse_u16(&format!("conflicts[{index}].vids"), value))
+                .collect::<Result<_, _>>()?;
+            Ok(ConflictRule {
+                vendor: entry.vendor,
+                vids,
+                driver_name: entry.driver_name,
+                processes: entry.processes,
+                advice: entry.advice,
+            })
+        })
+        .collect()
+}
+
+fn parse_webhid(raw: &str) -> Result<Vec<WebHidDirectoryEntry>, String> {
+    let file: WebHidDirectoryFile = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    check_schema(file.schema_version)?;
+    let mut ids = HashSet::new();
+    file.entries
+        .into_iter()
+        .map(|entry| {
+            let id = entry.id;
+            if id.trim().is_empty() || id.trim() != id || !ids.insert(id.clone()) {
+                return Err(format!("invalid or duplicate WebHID entry ID '{id}'"));
+            }
+            let match_usage_page = entry
+                .match_usage_page
+                .as_deref()
+                .map(|value| parse_u16(&format!("{id}.match_usage_page"), value))
+                .transpose()?;
+            let match_usage = entry
+                .match_usage
+                .as_deref()
+                .map(|value| parse_u16(&format!("{id}.match_usage"), value))
+                .transpose()?;
+            let vids = entry
+                .vids
+                .iter()
+                .map(|value| parse_u16(&format!("{id}.vids"), value))
+                .collect::<Result<Vec<_>, _>>()?;
+            if match_usage.is_some() && match_usage_page.is_none() {
+                return Err(format!("{id}.match_usage requires match_usage_page"));
+            }
+            if vids.is_empty() && match_usage_page.is_none() {
+                return Err(format!("{id} requires a VID or a usage page"));
+            }
+            if entry.allowed_origins.is_empty()
+                || entry
+                    .allowed_origins
+                    .iter()
+                    .any(|origin| origin.trim().is_empty())
+            {
+                return Err(format!("{id} requires nonempty allowed_origins"));
+            }
+            Ok(WebHidDirectoryEntry {
+                id,
+                vendor: entry.vendor,
+                label: entry.label,
+                category: entry.category,
+                match_usage_page,
+                match_usage,
+                vids,
+                url: entry.url,
+                allowed_origins: entry.allowed_origins,
+            })
+        })
+        .collect()
+}
+
+fn read_db_file<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|raw| parse(&raw))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 impl DeviceDatabase {
-    /// Loads conflict rules and Tier 3 WebHID directory from the given `device-db` directory.
-    /// Falls back gracefully to built-in defaults if files are missing.
+    /// Load each file independently, retaining the valid file if its sibling is unavailable.
     pub fn load_from_dir(db_dir: impl AsRef<Path>) -> Self {
+        let (database, _) = Self::load_with_diagnostics(db_dir);
+        database
+    }
+
+    /// Validate using the same typed parser as runtime discovery.
+    pub fn load_with_diagnostics(db_dir: impl AsRef<Path>) -> (Self, Vec<String>) {
         let root = db_dir.as_ref();
         let mut db = Self::default();
-
-        let conflicts_path = root.join("conflicts.json");
-        if let Ok(raw) = fs::read_to_string(&conflicts_path) {
-            if let Ok(parsed) = serde_json::from_str::<ConflictsFile>(&raw) {
-                db.conflict_rules = parsed
-                    .conflicts
-                    .into_iter()
-                    .map(|r| ConflictRule {
-                        vendor: r.vendor,
-                        vids: r.vids.iter().filter_map(|v| parse_hex_u16(v)).collect(),
-                        driver_name: r.driver_name,
-                        processes: r.processes,
-                        advice: r.advice,
-                    })
-                    .collect();
-            }
+        let mut errors = Vec::new();
+        match read_db_file(&root.join("conflicts.json"), parse_conflicts) {
+            Ok(rules) => db.conflict_rules = rules,
+            Err(error) => errors.push(error),
         }
-
-        let vendors_path = root.join("webhid-directory").join("vendors.json");
-        if let Ok(raw) = fs::read_to_string(&vendors_path) {
-            if let Ok(parsed) = serde_json::from_str::<WebHidDirectoryFile>(&raw) {
-                db.webhid_entries = parsed
-                    .entries
-                    .into_iter()
-                    .map(|e| WebHidDirectoryEntry {
-                        id: e.id,
-                        vendor: e.vendor,
-                        label: e.label,
-                        category: e.category,
-                        match_usage_page: e.match_usage_page.as_deref().and_then(parse_hex_u16),
-                        match_usage: e.match_usage.as_deref().and_then(parse_hex_u16),
-                        vids: e.vids.iter().filter_map(|v| parse_hex_u16(v)).collect(),
-                        url: e.url,
-                        allowed_origins: e.allowed_origins,
-                    })
-                    .collect();
-            }
+        match read_db_file(
+            &root.join("webhid-directory").join("vendors.json"),
+            parse_webhid,
+        ) {
+            Ok(entries) => db.webhid_entries = entries,
+            Err(error) => errors.push(error),
         }
-
-        db
+        (db, errors)
     }
 
     pub fn match_webhid(&self, vid: u16, endpoints: &[HidEndpointInfo]) -> Option<WebHidFallback> {

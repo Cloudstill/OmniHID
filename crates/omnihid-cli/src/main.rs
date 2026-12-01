@@ -191,8 +191,18 @@ fn try_safe_handshake(
 
 fn main() {
     let cli = Cli::parse();
-    let db = DeviceDatabase::load_from_dir(&cli.db_dir);
-    let specs = DeclarativeDeviceSpec::load_all_from_dir(cli.db_dir.join("devices"));
+    let validating = matches!(&cli.command, Commands::ValidateDb);
+    let (db, db_errors) = DeviceDatabase::load_with_diagnostics(&cli.db_dir);
+    if !validating {
+        for error in &db_errors {
+            eprintln!("[WARN] {error}");
+        }
+    }
+    let specs = if validating {
+        Vec::new()
+    } else {
+        DeclarativeDeviceSpec::load_all_from_dir(cli.db_dir.join("devices"))
+    };
 
     match cli.command {
         Commands::Probe {
@@ -390,63 +400,56 @@ fn main() {
             }
         }
         Commands::ValidateDb => {
-            let mut errors: Vec<String> = Vec::new();
+            let mut errors = db_errors;
             let mut seen_ids: HashSet<String> = HashSet::new();
 
-            // 1. Validate conflicts.json & vendors.json
-            let conflicts_path = cli.db_dir.join("conflicts.json");
-            if let Ok(raw) = fs::read_to_string(&conflicts_path) {
-                if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    errors.push(format!("conflicts.json invalid JSON: {}", e));
-                }
-            } else {
-                errors.push("Missing device-db/conflicts.json".to_string());
-            }
-
-            let vendors_path = cli.db_dir.join("webhid-directory").join("vendors.json");
-            if let Ok(raw) = fs::read_to_string(&vendors_path) {
-                if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    errors.push(format!("vendors.json invalid JSON: {}", e));
-                }
-            } else {
-                errors.push("Missing device-db/webhid-directory/vendors.json".to_string());
-            }
-
-            // 2. Validate every Tier 2 YAML device file (syntax + DFU safety + duplicate IDs)
+            // Validate every Tier 2 YAML device file (syntax + DFU safety + duplicate IDs)
             let devices_dir = cli.db_dir.join("devices");
             let mut yaml_count = 0usize;
-            if let Ok(entries) = fs::read_dir(&devices_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
-                        .unwrap_or(false)
-                    {
-                        yaml_count += 1;
-                        match DeclarativeDeviceSpec::load_from_yaml(&path) {
-                            Ok(spec) => {
-                                if !seen_ids.insert(spec.id.clone()) {
-                                    errors.push(format!(
-                                        "{}: duplicate device id '{}'",
-                                        path.display(),
-                                        spec.id
-                                    ));
-                                }
-                                if spec.match_rules.is_empty() {
-                                    errors.push(format!(
-                                        "{}: must define at least one match_rules entry",
-                                        path.display()
-                                    ));
-                                }
+            match fs::read_dir(&devices_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                errors.push(format!("{}: {error}", devices_dir.display()));
+                                continue;
                             }
-                            Err(e) => {
-                                errors.push(format!("{}: {}", path.display(), e));
+                        };
+                        let path = entry.path();
+                        if path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
+                            })
+                            .unwrap_or(false)
+                        {
+                            yaml_count += 1;
+                            match DeclarativeDeviceSpec::load_from_yaml(&path) {
+                                Ok(spec) => {
+                                    if !seen_ids.insert(spec.id.clone()) {
+                                        errors.push(format!(
+                                            "{}: duplicate device id '{}'",
+                                            path.display(),
+                                            spec.id
+                                        ));
+                                    }
+                                    if spec.match_rules.is_empty() {
+                                        errors.push(format!(
+                                            "{}: must define at least one match_rules entry",
+                                            path.display()
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    errors.push(format!("{}: {}", path.display(), e));
+                                }
                             }
                         }
                     }
                 }
+                Err(error) => errors.push(format!("{}: {error}", devices_dir.display())),
             }
 
             if errors.is_empty() {
