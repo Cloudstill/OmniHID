@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
+import { registerCaptureDraftIpc } from './capture-drafts';
 import { createProbeQueue } from './probe-queue';
 import { createNativeQueue } from './native-queue';
 import { createManualOverride } from './manual-override';
@@ -416,14 +417,7 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
-  ipcMain.handle('omnihid:save-yaml-draft', async (_evt, filename: string, content: string) => {
-    const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '-');
-    const finalName = safeName.endsWith('.yaml') ? safeName : `${safeName}.yaml`;
-    const targetPath = path.join(DB_DIR, 'devices', finalName);
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    fs.writeFileSync(targetPath, content, 'utf-8');
-    return { ok: true, path: targetPath };
-  });
+  registerCaptureDraftIpc(ipcMain, fromMainWindow, () => app.getPath('userData'));
 
   ipcMain.handle('omnihid:set-sniffer', async (_evt, enabled: boolean) => {
     snifferEnabled = Boolean(enabled);

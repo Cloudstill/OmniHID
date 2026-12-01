@@ -28,8 +28,9 @@ cargo run -p omnihid-cli -- probe --all
 
 1. 在 OmniHID 桌面端打开该设备的内置 WebHID 容器；
 2. 点击顶部 **“开启报文抓包助手”**，在网页驱动里触发单变量操作（如刷新电量、切 1000Hz -> 4000Hz、改 DPI 800 -> 1600）；
-3. 点击抽屉中的 **“保存到 device-db”** 生成草稿，按抓到的字节偏移完善 `read_battery` / `set_polling_rate` / `set_dpi`；
-4. 运行本地校验确保格式与安全规则全部通过：
+3. 点击抽屉中的 **“保存草稿”**。保存成功后会显示完整路径；每次抓取单独保存在应用用户数据目录的 `drafts/` 下，不会覆盖旧草稿或自动加载为设备协议。
+4. 检查并完善草稿中的设备信息、报文字节偏移及命令，将审核后的 YAML 以唯一设备 ID 放入 `device-db/devices/`；
+5. 运行本地校验确保格式与安全规则全部通过：
    ```powershell
    cargo run -p omnihid-cli -- validate-db
    ```
