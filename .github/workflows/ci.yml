@@ -2,9 +2,12 @@ name: OmniHID CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "fix/**"]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   rust-core-and-db:
@@ -17,8 +20,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust workspace tests
         run: cargo test --locked --workspace
-      - name: Validate device-db specs & DFU safety guardrails
-        run: cargo run --locked -p omnihid-cli -- validate-db
+      - name: Build release CLI
+        run: cargo build --release --locked -p omnihid-cli
+      - name: Smoke-test release CLI against the bundled database
+        run: cargo run --release --locked -p omnihid-cli -- validate-db
 
   desktop-app:
     runs-on: windows-latest
@@ -31,7 +36,26 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Test desktop refresh and WebHID policy
+      - name: Verify Electron binary installation
+        run: pnpm --filter @omnihid/desktop exec electron --version
+      - name: Run desktop regression tests
         run: pnpm --filter @omnihid/desktop test
       - name: Typecheck & build desktop shell
         run: pnpm --filter @omnihid/desktop run typecheck && pnpm --filter @omnihid/desktop run build
+
+  desktop-renderer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - name: Install renderer dependencies without downloading Electron
+        run: pnpm install --frozen-lockfile
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      - run: pnpm --filter @omnihid/desktop run build:renderer
+      - name: Test production renderer with a mocked desktop bridge
+        run: CHROMIUM_PATH="$(command -v google-chrome)" node apps/desktop/tests/profiles.browser.cjs

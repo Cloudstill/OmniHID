@@ -30,9 +30,11 @@
 
 ### 1. 编译与运行 Rust 硬件探测
 ```powershell
-cargo test --workspace
-cargo run -p omnihid-cli -- validate-db
-cargo run -p omnihid-cli -- probe --handshake
+cargo test --locked --workspace
+cargo build --release --locked -p omnihid-cli
+cargo run --release --locked -p omnihid-cli -- validate-db
+# 已连接受支持的设备时，再运行：
+# cargo run --release --locked -p omnihid-cli -- probe --handshake
 ```
 
 ### 2. 安装并启动桌面端
@@ -48,8 +50,10 @@ pnpm --filter @omnihid/desktop start
 
 ## 安全与法律红线
 - **严禁 OTA / DFU / 固件刷写**：`validate-db` 与声明式引擎均静态阻断包含 Bootloader / 固件擦写语义的指令，防止硬件变砖。
-- **零反作弊风险**：前台进程联动仅调用标准 Win32 只读元数据 API（`GetForegroundWindow` + `QueryFullProcessImageNameW`），不做任何进程注入或输入 Hook。
+- **不使用进程注入或输入 Hook**：前台进程联动仅调用标准 Win32 只读元数据 API（`GetForegroundWindow` + `QueryFullProcessImageNameW`），这不构成对第三方反作弊系统兼容性的保证。
 - **净室协议实现**：不打包或反编译任何厂商闭源客户端二进制文件。
+
+发布前请完成 [Windows 与外设验收清单](./docs/release-checklist.md)。CI 通过不等于已通过真机或安装包验收。
 
 ## 贡献新外设适配
 无需从头写 Rust 代码，按设备协议复杂度选择 Tier 3（10 行 JSON）或 Tier 2（YAML 描述）即可提交适配，详见：[docs/contributing-device.md](./docs/contributing-device.md)。
