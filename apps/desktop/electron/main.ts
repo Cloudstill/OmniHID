@@ -9,12 +9,13 @@ import {
   Tray,
   WebContentsView,
 } from 'electron';
-import { execFile, spawn, ChildProcess } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { promisify, TextDecoder } from 'node:util';
+import { promisify } from 'node:util';
 import { registerCaptureDraftIpc } from './capture-drafts';
+import { foregroundReader, superviseWatcher } from './watcher';
 import { createProbeQueue } from './probe-queue';
 import { createNativeQueue } from './native-queue';
 import { createManualOverride } from './manual-override';
@@ -38,8 +39,8 @@ interface ActiveWebHidLease {
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let hotplugProc: ChildProcess | null = null;
-let appWatchProc: ChildProcess | null = null;
+let stopHotplug: (() => void) | undefined;
+let stopAppWatch: (() => void) | undefined;
 let pollInterval: NodeJS.Timeout | null = null;
 let hotplugDebounce: NodeJS.Timeout | null = null;
 let activeWebHid: ActiveWebHidLease | null = null;
@@ -188,60 +189,44 @@ const runProbe = createProbeQueue(async (handshake) => {
 });
 
 function startBackgroundBridges(): void {
-  const cli = resolveCliBinary();
-
-  // 1. Native Windows WM_DEVICECHANGE HID hotplug watcher
-  const hotplug = spawn(cli, ['--db-dir', DB_DIR, 'watch', '--json'], {
-    cwd: REPO_ROOT,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  hotplugProc = hotplug;
-  hotplug.on('error', (error) => {
-    console.warn('OmniHID hotplug watcher could not start:', error.message);
-  });
-  hotplug.stdout?.on('data', () => {
+  const changed = () => {
     if (hotplugDebounce) clearTimeout(hotplugDebounce);
     hotplugDebounce = setTimeout(() => {
       hotplugDebounce = null;
       void runProbe(false, true).catch(() => {});
     }, 350);
-  });
-
-  // 2. Read-only foreground window .exe watcher for Auto-Profile switching
-  const appWatch = spawn(cli, ['--db-dir', DB_DIR, 'watch-app', '--json', '--interval-ms', '800'], {
-    cwd: REPO_ROOT,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  appWatchProc = appWatch;
-  appWatch.on('error', (error) => {
-    console.warn('OmniHID foreground watcher could not start:', error.message);
-  });
-  const decoder = new TextDecoder();
-  let lineBuf = '';
-  appWatch.stdout?.on('data', (chunk: Buffer) => {
-    lineBuf += decoder.decode(chunk, { stream: true });
-    const lines = lineBuf.split(/\r?\n/);
-    lineBuf = lines.pop() ?? '';
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const evt = JSON.parse(trimmed);
-        if (evt.exe === null || typeof evt.exe === 'string') {
-          if (evt.exe?.trim().toLowerCase() !== currentForegroundExe?.trim().toLowerCase()) {
-            manualOverride.reset();
-          }
-          currentForegroundExe = evt.exe;
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('omnihid:foreground-app', evt.exe);
-          }
-          evaluateAutoSwitch();
-        }
-      } catch {
-        // ignore malformed line
-      }
+  };
+  const foreground = (exe: string | null) => {
+    if (exe?.trim().toLowerCase() !== currentForegroundExe?.trim().toLowerCase()) {
+      manualOverride.reset();
     }
-  });
+    currentForegroundExe = exe;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('omnihid:foreground-app', exe);
+    }
+    evaluateAutoSwitch();
+  };
+
+  if (process.platform === 'win32') {
+    const start = (...args: string[]) => spawn(resolveCliBinary(), ['--db-dir', DB_DIR, ...args], {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    stopHotplug = superviseWatcher({
+      launch: () => start('watch', '--json'),
+      consume: () => changed,
+      lost: reason => console.warn('OmniHID hotplug watcher interrupted:', reason),
+      reconnected: changed, // A device might have changed while disconnected.
+    });
+    stopAppWatch = superviseWatcher({
+      launch: () => start('watch-app', '--json', '--interval-ms', '800'),
+      consume: () => foregroundReader(foreground),
+      lost: reason => {
+        console.warn('OmniHID foreground watcher interrupted:', reason);
+        foreground(null); // Never apply a stale scene while the watcher is unavailable.
+      },
+    });
+  }
 
   // 3. Gentle 60s background battery refresh (skipped when WebHID lease is active)
   pollInterval = setInterval(() => {
@@ -574,6 +559,6 @@ app.on('before-quit', () => {
   closeActiveWebHidLease();
   if (pollInterval) clearInterval(pollInterval);
   if (hotplugDebounce) clearTimeout(hotplugDebounce);
-  hotplugProc?.kill();
-  appWatchProc?.kill();
+  stopHotplug?.();
+  stopAppWatch?.();
 });
