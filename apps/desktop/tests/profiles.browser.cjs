@@ -56,11 +56,21 @@ function openBrowser(exe, profile) {
   let seq = 0, rx = '', stderr = '';
   const pending = new Map();
   child.stderr.on('data', (data) => { stderr = (stderr + data).slice(-2000); });
-  const ended = new Promise((resolve) => {
-    child.once('error', resolve); child.once('exit', (code, signal) => resolve(new Error(`Chrome exit ${code ?? signal}: ${stderr}`)));
-  });
   let terminalError;
-  ended.then((why) => { terminalError = why; for (const cb of pending.values()) cb.reject(why); pending.clear(); });
+  const closed = new Promise((resolve) => child.once('close', () => resolve(true)));
+  const retire = (why) => {
+    if (terminalError) return;
+    terminalError = why;
+    for (const cb of pending.values()) cb.reject(why);
+    pending.clear();
+  };
+  const launch = new Promise((resolve) => {
+    child.once('spawn', () => resolve(null));
+    child.on('error', (error) => { retire(error); resolve(error); });
+  });
+  child.once('exit', (code, signal) => retire(new Error(`Chrome exit ${code ?? signal}: ${stderr}`)));
+  // The browser can close the input pipe while a CDP command is still in transit.
+  child.stdio[3].on('error', retire);
   child.stdio[4].setEncoding('utf8').on('data', (chunk) => {
     rx += chunk;
     for (;;) {
@@ -71,14 +81,31 @@ function openBrowser(exe, profile) {
       if (result.error) cb.reject(Error(result.error.message)); else cb.resolve(result.result);
     }
   });
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    if (terminalError) return reject(terminalError);
-    const id = ++seq;
-    const timeout = setTimeout(() => { pending.delete(id); reject(Error('Chrome timeout: ' + method)); }, 12000);
-    pending.set(id, { resolve: (v) => { clearTimeout(timeout); resolve(v); }, reject: (e) => { clearTimeout(timeout); reject(e); } });
-    child.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
-  });
-  return { send, close: async () => { child.kill(); await ended; } };
+  async function send(method, params = {}, sessionId) {
+    const error = await launch;
+    if (error || terminalError) throw error ?? terminalError;
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      const timeout = setTimeout(() => { pending.delete(id); reject(Error('Chrome timeout: ' + method)); }, 12000);
+      pending.set(id, { resolve: (v) => { clearTimeout(timeout); resolve(v); }, reject: (e) => { clearTimeout(timeout); reject(e); } });
+      child.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
+    });
+  }
+  const waitForClose = (ms) => Promise.race([closed, delay(ms, false, { ref: false })]);
+
+  async function close() {
+    // Let Chromium finish flushing its profile. An exit can beat the CDP reply.
+    void send('Browser.close').catch(() => {});
+    if (await waitForClose(3000)) return;
+    child.kill('SIGTERM');
+    if (await waitForClose(1500)) return;
+    child.kill('SIGKILL');
+    if (!(await waitForClose(2500))) {
+      throw new Error(`Chrome did not close; profile left at ${profile}`);
+    }
+  }
+
+  return { send, close };
 }
 
 test('profile setup survives failures, preserves existing rules, and exposes only writable controls', { timeout: 55000 }, async (t) => {
@@ -94,11 +121,16 @@ test('profile setup survives failures, preserves existing rules, and exposes onl
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => server.close());
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-profile-ui-'));
   const exe = process.env.CHROMIUM_PATH || ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(fs.existsSync);
   assert.ok(exe, 'Set CHROMIUM_PATH to an installed Chrome/Chromium executable');
-  const browser = openBrowser(exe, dir);
-  t.after(async () => { await browser.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-profile-ui-'));
+  let browser;
+  t.after(async () => {
+    await browser?.close();
+    // Allow briefly lingering Chromium helpers to finish releasing profile files.
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+  });
+  browser = openBrowser(exe, dir);
   const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params) => browser.send(method, params, sessionId);
