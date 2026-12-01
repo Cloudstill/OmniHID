@@ -15,6 +15,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify, TextDecoder } from 'node:util';
 import { createProbeQueue } from './probe-queue';
+import { createNativeQueue } from './native-queue';
+import { createManualOverride } from './manual-override';
 import { createProfileScheduler, selectProfile } from './profile-scheduler';
 import { createProfileStore } from './profile-store';
 import {
@@ -24,14 +26,7 @@ import type { LogicalDevice, ProbeReport, WebHidFallback } from '../src/types';
 
 const execFileAsync = promisify(execFile);
 
-async function trackNativeOperation<T>(run: () => Promise<T>): Promise<T> {
-  nativeOperations++;
-  try {
-    return await run();
-  } finally {
-    nativeOperations--;
-  }
-}
+const nativeQueue = createNativeQueue();
 
 interface ActiveWebHidLease {
   deviceId: string;
@@ -47,10 +42,9 @@ let appWatchProc: ChildProcess | null = null;
 let pollInterval: NodeJS.Timeout | null = null;
 let hotplugDebounce: NodeJS.Timeout | null = null;
 let activeWebHid: ActiveWebHidLease | null = null;
-let nativeOperations = 0;
 let lastKnownDevices: LogicalDevice[] = [];
 let currentForegroundExe: string | null = null;
-const manuallySetDevices = new Set<string>();
+const manualOverride = createManualOverride();
 let snifferEnabled = false;
 let isQuitting = false;
 const lastLowBatteryAlertMs = new Map<string, number>();
@@ -71,31 +65,34 @@ const profiles = createProfileStore(PROFILES_FILE, (error) => {
   console.warn('OmniHID profile config could not load:', error);
 });
 
-async function applyDevicePolling(deviceId: string, rateHz: number): Promise<unknown> {
+function requireNativeDeviceAccess(deviceId: string): void {
   if (activeWebHid?.target && activeWebHid.deviceId === deviceId) {
     throw new Error('设备当前由 WebHID 容器接管，请先关闭网页驱动标签页');
   }
-  const cli = resolveCliBinary();
-  const { stdout } = await trackNativeOperation(() => execFileAsync(
-    cli,
-    ['--db-dir', DB_DIR, 'set-polling', '--device-id', deviceId, '--rate', String(rateHz)],
-    { cwd: REPO_ROOT, timeout: 5000 }
-  ));
-  return JSON.parse(stdout);
 }
 
-async function applyDeviceDpi(deviceId: string, dpi: number): Promise<unknown> {
-  if (activeWebHid?.target && activeWebHid.deviceId === deviceId) {
-    throw new Error('设备当前由 WebHID 容器接管，请先关闭网页驱动标签页');
-  }
-  const cli = resolveCliBinary();
-  const { stdout } = await trackNativeOperation(() => execFileAsync(
-    cli,
-    ['--db-dir', DB_DIR, 'set-dpi', '--device-id', deviceId, '--dpi', String(dpi)],
-    { cwd: REPO_ROOT, timeout: 5000 }
-  ));
-  return JSON.parse(stdout);
+function applyDeviceSetting(
+  deviceId: string, setting: { rateHz: number } | { dpi: number },
+  isCurrent = () => true,
+): Promise<unknown> {
+  requireNativeDeviceAccess(deviceId);
+  return nativeQueue.runIfCurrent(async () => {
+    requireNativeDeviceAccess(deviceId);
+    const args = 'rateHz' in setting
+      ? ['set-polling', '--device-id', deviceId, '--rate', String(setting.rateHz)]
+      : ['set-dpi', '--device-id', deviceId, '--dpi', String(setting.dpi)];
+    const { stdout } = await execFileAsync(resolveCliBinary(), ['--db-dir', DB_DIR, ...args], {
+      cwd: REPO_ROOT,
+      timeout: 5000,
+    });
+    return JSON.parse(stdout);
+  }, isCurrent);
 }
+
+const applyDevicePolling = (deviceId: string, rateHz: number, isCurrent?: () => boolean) =>
+  applyDeviceSetting(deviceId, { rateHz }, isCurrent);
+const applyDeviceDpi = (deviceId: string, dpi: number, isCurrent?: () => boolean) =>
+  applyDeviceSetting(deviceId, { dpi }, isCurrent);
 
 const profileScheduler = createProfileScheduler({
   setPolling: applyDevicePolling,
@@ -112,17 +109,26 @@ function evaluateAutoSwitch(): void {
   const exe = currentForegroundExe;
   const rule = exe ? selectProfile(profiles.get(), exe) : undefined;
   const device = rule ? lastKnownDevices.find((entry) => entry.id === rule.deviceId) : undefined;
-  const eligible = device && !manuallySetDevices.has(device.id) && (device.status === 'online' || device.status === 'sleeping') &&
+  const eligible = device && !manualOverride.isBlocked(device.id) && (device.status === 'online' || device.status === 'sleeping') &&
     !(activeWebHid?.target && activeWebHid.deviceId === device.id);
   void profileScheduler.request(exe && rule && eligible && !isQuitting ? { exe, rule } : null)
     .catch((error) => console.warn('OmniHID profile scheduler error:', error));
 }
 
 async function applyManualSetting(deviceId: string, apply: () => Promise<unknown>): Promise<unknown> {
-  manuallySetDevices.add(deviceId);
+  requireNativeDeviceAccess(deviceId);
+  const finish = manualOverride.begin(deviceId);
   profileScheduler.invalidateDevice(deviceId);
   evaluateAutoSwitch();
-  return apply();
+  let success = false;
+  try {
+    const result = await apply();
+    success = true;
+    return result;
+  } finally {
+    finish(success);
+    evaluateAutoSwitch();
+  }
 }
 
 function maybeNotifyLowBattery(devices: LogicalDevice[]): void {
@@ -146,17 +152,15 @@ function maybeNotifyLowBattery(devices: LogicalDevice[]): void {
 }
 
 const runProbe = createProbeQueue(async (handshake) => {
-  const cli = resolveCliBinary();
-  const args = ['--db-dir', DB_DIR, 'probe', '--json'];
-  const mayHandshake = handshake && !activeWebHid?.target;
-  if (mayHandshake) args.push('--handshake');
-
-  const probe = () => execFileAsync(cli, args, {
-    cwd: REPO_ROOT,
-    timeout: 8000,
-    maxBuffer: 4 * 1024 * 1024,
+  const { stdout } = await nativeQueue.run(() => {
+    const args = ['--db-dir', DB_DIR, 'probe', '--json'];
+    if (handshake && !activeWebHid?.target) args.push('--handshake');
+    return execFileAsync(resolveCliBinary(), args, {
+      cwd: REPO_ROOT,
+      timeout: 8000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
   });
-  const { stdout } = await (mayHandshake ? trackNativeOperation(probe) : probe());
   const parsed: ProbeReport = JSON.parse(stdout);
 
   if (activeWebHid?.target && Array.isArray(parsed.logical_devices)) {
@@ -222,12 +226,14 @@ function startBackgroundBridges(): void {
       if (!trimmed) continue;
       try {
         const evt = JSON.parse(trimmed);
-        if (typeof evt.exe === 'string') {
-          if (evt.exe.trim().toLowerCase() !== currentForegroundExe?.trim().toLowerCase()) {
-            manuallySetDevices.clear();
+        if (evt.exe === null || typeof evt.exe === 'string') {
+          if (evt.exe?.trim().toLowerCase() !== currentForegroundExe?.trim().toLowerCase()) {
+            manualOverride.reset();
           }
           currentForegroundExe = evt.exe;
-          mainWindow?.webContents.send('omnihid:foreground-app', evt.exe);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('omnihid:foreground-app', evt.exe);
+          }
           evaluateAutoSwitch();
         }
       } catch {
@@ -379,11 +385,19 @@ function registerIpcHandlers(): void {
     return runProbe(Boolean(handshake));
   });
 
-  ipcMain.handle('omnihid:set-polling', async (_evt, deviceId: string, rateHz: number) => {
+  ipcMain.handle('omnihid:set-polling', async (event, deviceId: string, rateHz: number) => {
+    if (!fromMainWindow(event) || typeof deviceId !== 'string' ||
+        !Number.isSafeInteger(rateHz) || rateHz < 1 || rateHz > 0xffff) {
+      throw new Error('回报率设置无效');
+    }
     return applyManualSetting(deviceId, () => applyDevicePolling(deviceId, rateHz));
   });
 
-  ipcMain.handle('omnihid:set-dpi', async (_evt, deviceId: string, dpi: number) => {
+  ipcMain.handle('omnihid:set-dpi', async (event, deviceId: string, dpi: number) => {
+    if (!fromMainWindow(event) || typeof deviceId !== 'string' ||
+        !Number.isSafeInteger(dpi) || dpi < 1 || dpi > 0xffffffff) {
+      throw new Error('DPI 设置无效');
+    }
     return applyManualSetting(deviceId, () => applyDeviceDpi(deviceId, dpi));
   });
 
@@ -397,7 +411,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('omnihid:save-profiles', async (event, cfg: unknown) => {
     if (!fromMainWindow(event)) return { ok: false };
     profiles.save(cfg);
-    manuallySetDevices.clear();
+    manualOverride.reset();
     evaluateAutoSwitch();
     return { ok: true };
   });
@@ -449,7 +463,7 @@ function registerIpcHandlers(): void {
         pid: inventoryDevice.pid,
         serial: inventoryDevice.serial_number ?? undefined,
       } : null;
-      if (target && nativeOperations > 0) throw new Error('设备正在同步，请稍后重试');
+      if (target && nativeQueue.busy) throw new Error('设备正在同步，请稍后重试');
       closeActiveWebHidLease();
 
       // A separate in-memory session for each paired view confines Electron's built-in

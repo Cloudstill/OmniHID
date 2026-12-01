@@ -6,8 +6,8 @@ export interface ProfileIntent {
 }
 
 interface ProfileIo {
-  setPolling: (deviceId: string, rate: number) => Promise<unknown>;
-  setDpi: (deviceId: string, dpi: number) => Promise<unknown>;
+  setPolling: (deviceId: string, rate: number, isCurrent: () => boolean) => Promise<unknown>;
+  setDpi: (deviceId: string, dpi: number, isCurrent: () => boolean) => Promise<unknown>;
   onApplied: (intent: ProfileIntent) => void;
   onFailure: (error: unknown, intent: ProfileIntent) => void;
 }
@@ -29,21 +29,22 @@ function key(intent: ProfileIntent): string {
 /** Keep at most one profile in flight; apply the newest eligible profile after it. */
 export function createProfileScheduler(io: ProfileIo) {
   let desired: ProfileIntent | null = null;
-  let applied: ProfileIntent | null = null;
+  const applied = new Map<string, string>();
   let active: Promise<void> | null = null;
 
   async function drain(): Promise<void> {
     try {
-      while (desired && (!applied || key(desired) !== key(applied))) {
+      while (desired && applied.get(desired.rule.deviceId) !== key(desired)) {
         const target = desired;
         const { deviceId, pollingRateHz, dpi } = target.rule;
         const current = () => desired && key(desired) === key(target) ? desired : null;
+        const isCurrent = () => current() !== null;
         // A partly applied profile can invalidate the previous hardware settings.
-        applied = null;
+        applied.delete(deviceId);
         try {
-          if (pollingRateHz !== undefined) await io.setPolling(deviceId, pollingRateHz);
+          if (pollingRateHz !== undefined) await io.setPolling(deviceId, pollingRateHz, isCurrent);
           if (!current()) continue;
-          if (dpi !== undefined) await io.setDpi(deviceId, dpi);
+          if (dpi !== undefined) await io.setDpi(deviceId, dpi, isCurrent);
         } catch (error) {
           if (!current()) continue;
           io.onFailure(error, target);
@@ -52,7 +53,7 @@ export function createProfileScheduler(io: ProfileIo) {
         }
         const latest = current();
         if (latest) {
-          applied = latest;
+          applied.set(deviceId, key(latest));
           io.onApplied(latest);
         }
       }
@@ -70,7 +71,7 @@ export function createProfileScheduler(io: ProfileIo) {
       return active;
     },
     invalidateDevice(deviceId: string): void {
-      if (applied?.rule.deviceId === deviceId) applied = null;
+      applied.delete(deviceId);
     },
   };
 }

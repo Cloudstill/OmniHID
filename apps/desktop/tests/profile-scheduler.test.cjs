@@ -61,3 +61,37 @@ test('failure retries only on a new signal; duplicate success merges until devic
   await scheduler.request(target);
   assert.equal(count, 3);
 });
+
+test('an independent device keeps its last applied profile', async () => {
+  const calls = [];
+  const scheduler = createProfileScheduler({
+    setPolling: async (id) => calls.push(id),
+    setDpi: async () => {},
+    onApplied: () => {},
+    onFailure: assert.fail,
+  });
+  const first = intent(rule('first', 'one.exe', 1000));
+  const second = intent({ ...rule('second', 'two.exe', 1000), deviceId: 'other-mouse' });
+  await scheduler.request(first);
+  await scheduler.request(second);
+  await scheduler.request(first);
+  assert.deepEqual(calls, ['mouse', 'other-mouse']);
+});
+
+test('losing foreground during a write cancels the remaining settings and notice', async () => {
+  let release;
+  const done = new Promise((resolve) => { release = resolve; });
+  let started;
+  const first = new Promise((resolve) => { started = resolve; });
+  const scheduler = createProfileScheduler({
+    setPolling: async () => { started(); await done; },
+    setDpi: async () => assert.fail('stale DPI change'),
+    onApplied: () => assert.fail('stale success notice'),
+    onFailure: assert.fail,
+  });
+  const pending = scheduler.request(intent(rule('game', 'game.exe', 2000, 800)));
+  await first;
+  scheduler.request(null);
+  release();
+  await pending;
+});

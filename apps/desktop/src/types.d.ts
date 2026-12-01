@@ -146,7 +146,7 @@ export interface OmniHidApi {
   closeWebHidView: () => Promise<{ ok: boolean }>;
   onProbeUpdated: (cb: (report: ProbeReport) => void) => () => void;
   onSnifferPacket: (cb: (packet: SnifferPacket) => void) => () => void;
-  onForegroundApp: (cb: (exe: string) => void) => () => void;
+  onForegroundApp: (cb: (exe: string | null) => void) => () => void;
   onProfileApplied: (cb: (info: { ruleId: string; ruleName: string; exe: string }) => void) => () => void;
 }
 

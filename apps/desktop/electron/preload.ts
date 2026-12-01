@@ -25,8 +25,8 @@ contextBridge.exposeInMainWorld('omnihid', {
     ipcRenderer.on('omnihid:sniffer-packet', listener);
     return () => ipcRenderer.removeListener('omnihid:sniffer-packet', listener);
   },
-  onForegroundApp: (cb: (exe: string) => void) => {
-    const listener = (_evt: unknown, exe: string) => cb(exe);
+  onForegroundApp: (cb: (exe: string | null) => void) => {
+    const listener = (_evt: unknown, exe: string | null) => cb(exe);
     ipcRenderer.on('omnihid:foreground-app', listener);
     return () => ipcRenderer.removeListener('omnihid:foreground-app', listener);
   },

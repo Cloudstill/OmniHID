@@ -189,6 +189,10 @@ fn try_safe_handshake(
     }
 }
 
+fn foreground_event_json(exe: Option<&str>) -> serde_json::Value {
+    serde_json::json!({ "exe": exe, "timestamp": chrono::Utc::now() })
+}
+
 fn main() {
     let cli = Cli::parse();
     let validating = matches!(&cli.command, Commands::ValidateDb);
@@ -384,15 +388,10 @@ fn main() {
             loop {
                 let current = get_foreground_process_name();
                 if current != last_app {
-                    if let Some(ref exe) = current {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::json!({ "exe": exe, "timestamp": chrono::Utc::now() })
-                            );
-                        } else {
-                            println!("[FOREGROUND] {}", exe);
-                        }
+                    if json {
+                        println!("{}", foreground_event_json(current.as_deref()));
+                    } else if let Some(ref exe) = current {
+                        println!("[FOREGROUND] {}", exe);
                     }
                     last_app = current;
                 }
@@ -563,6 +562,14 @@ fn print_device_line(dev: &LogicalDevice) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_watcher_reports_loss_as_explicit_null() {
+        assert_eq!(foreground_event_json(Some("game.exe"))["exe"], "game.exe");
+        let lost = foreground_event_json(None);
+        assert!(lost.as_object().unwrap().contains_key("exe"));
+        assert!(lost["exe"].is_null());
+    }
 
     #[test]
     fn native_access_rejects_conflicts_and_leases_but_can_wake_sleeping_devices() {
