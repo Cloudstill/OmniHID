@@ -97,9 +97,9 @@ struct ProbeReport {
 fn enrich_with_declarative_specs(devices: &mut [LogicalDevice], specs: &[DeclarativeDeviceSpec]) {
     for dev in devices {
         let mut matches = specs.iter().flat_map(|spec| {
-            dev.endpoints.iter().filter_map(move |ep| {
-                spec.matches_endpoint(ep).then_some((spec, ep))
-            })
+            dev.endpoints
+                .iter()
+                .filter_map(move |ep| spec.matches_endpoint(ep).then_some((spec, ep)))
         });
         if let Some((spec, endpoint)) = matches.next() {
             // The settings commands resolve the published spec ID again. A duplicate
@@ -423,6 +423,7 @@ fn main() {
             // Validate every Tier 2 YAML device file (syntax + DFU safety + duplicate IDs)
             let devices_dir = cli.db_dir.join("devices");
             let mut yaml_count = 0usize;
+            let mut active_specs = Vec::new();
             match fs::read_dir(&devices_dir) {
                 Ok(entries) => {
                     for entry in entries {
@@ -458,6 +459,7 @@ fn main() {
                                             path.display()
                                         ));
                                     }
+                                    active_specs.push((path, spec));
                                 }
                                 Err(e) => {
                                     errors.push(format!("{}: {}", path.display(), e));
@@ -467,6 +469,24 @@ fn main() {
                     }
                 }
                 Err(error) => errors.push(format!("{}: {error}", devices_dir.display())),
+            }
+
+            // Report a stable pair of source files. Rules in a single file may
+            // describe multiple endpoints without declaring competing adapters.
+            active_specs.sort_by(|left, right| left.0.cmp(&right.0));
+            for (i, (left_path, left)) in active_specs.iter().enumerate() {
+                for (right_path, right) in &active_specs[i + 1..] {
+                    for left_rule in &left.match_rules {
+                        if right.match_rules.iter().any(|r| left_rule.overlaps(r)) {
+                            errors.push(format!(
+                                "{} ({}) and {} ({}): overlapping match rules for {:04X}:{:04X}",
+                                left_path.display(), left.id, right_path.display(), right.id,
+                                left_rule.vid, left_rule.pid
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
 
             if errors.is_empty() {
@@ -617,7 +637,10 @@ mod tests {
     }
 
     fn assert_no_native_access(dev: &LogicalDevice) {
-        assert_eq!(dev.protocol_hint.as_deref(), Some("ambiguous_declarative_match"));
+        assert_eq!(
+            dev.protocol_hint.as_deref(),
+            Some("ambiguous_declarative_match")
+        );
         assert!(dev.config_endpoint.is_none());
         assert_eq!(dev.writable_controls, Default::default());
         assert_eq!(dev.capabilities, Default::default());
@@ -629,7 +652,10 @@ mod tests {
         let mut other = atk.clone();
         other.id = "alternative".into();
         let mut dev = test_device();
-        enrich_with_declarative_specs(std::slice::from_mut(&mut dev), std::slice::from_ref(&atk));
+        enrich_with_declarative_specs(
+            std::slice::from_mut(&mut dev),
+            std::slice::from_ref(&atk),
+        );
         assert!(dev.writable_controls.dpi && dev.config_endpoint.is_some());
         for ordered in [[&atk, &other], [&other, &atk]] {
             let specs = ordered.map(Clone::clone);
@@ -639,7 +665,10 @@ mod tests {
 
         let mut duplicate_id = atk.clone();
         duplicate_id.match_rules.clear(); // Cannot match this device, but shares its lookup key.
-        enrich_with_declarative_specs(std::slice::from_mut(&mut dev), &[duplicate_id, atk.clone()]);
+        enrich_with_declarative_specs(
+            std::slice::from_mut(&mut dev),
+            &[duplicate_id, atk.clone()],
+        );
         assert_no_native_access(&dev);
 
         let mut second = dev.endpoints[0].clone();
@@ -647,6 +676,42 @@ mod tests {
         dev.endpoints.push(second);
         enrich_with_declarative_specs(std::slice::from_mut(&mut dev), &[atk]);
         assert_no_native_access(&dev);
+    }
+
+    #[test]
+    fn shipped_db_keeps_disputed_fingerprint_in_discovery_only() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../device-db");
+        let specs = DeclarativeDeviceSpec::load_all_from_dir(dir.join("devices"));
+        assert!(!specs.iter().any(|s| s.id == "example-paw3395-public"));
+        let engine = DiscoveryEngine::new(DeviceDatabase::load_from_dir(&dir));
+        for (vid, pid, writable) in [(0x3554, 0xfa09, false), (0x373b, 0x11d8, true)] {
+            let mut ep = test_device().endpoints.remove(0);
+            ep.vid = vid;
+            ep.pid = pid;
+            let mut devices = engine.build_logical_devices(
+                vec![ep],
+                &HashSet::new(),
+                &StateCache::default(),
+                &LeaseManager::new(),
+            );
+            enrich_with_declarative_specs(&mut devices, &specs);
+            let device = &devices[0];
+            assert_eq!(device.writable_controls.dpi, writable);
+            assert_eq!(
+                device.writable_controls.polling_rates_hz.contains(&8000),
+                writable
+            );
+            if writable {
+                assert_eq!(
+                    device.protocol_hint.as_deref(),
+                    Some("declarative:atk-compx-8k-wireless")
+                );
+            } else {
+                assert_eq!(device.adapter_tier, AdapterTier::WebhidOnly);
+                assert!(device.webhid_fallback.is_some());
+                assert_eq!(device.writable_controls, Default::default());
+            }
+        }
     }
 
     #[test]

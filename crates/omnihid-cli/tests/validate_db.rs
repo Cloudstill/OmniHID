@@ -90,3 +90,40 @@ fn rejects_invalid_vid_and_usage_without_a_page() {
         "{stderr}"
     );
 }
+
+#[test]
+fn rejects_intersecting_active_specs_and_accepts_disjoint_interfaces() {
+    let db = Fixture::new();
+    let spec = |id: &str, page: Option<u16>, usage: Option<u16>| {
+        let mut rule = String::from("  - vid: 123\n    pid: 456\n");
+        if let Some(value) = page {
+            rule.push_str(&format!("    usage_page: {value}\n"));
+        }
+        if let Some(value) = usage {
+            rule.push_str(&format!("    usage: {value}\n"));
+        }
+        format!(
+            "schema_version: 1\nid: {id}\nname: Example\nvendor: Example\ncategory: mouse\nmatch_rules:\n{rule}protocol:\n  type: declarative_hid_v1\n  report_size: 8\n  commands: {{}}\n"
+        )
+    };
+
+    // The selectors intersect even though neither is a subset of the other.
+    let a = db.0.join("devices/a.yaml");
+    let b = db.0.join("devices/b.yaml");
+    fs::write(&a, spec("left", Some(1), None)).unwrap();
+    fs::write(&b, spec("right", None, Some(2))).unwrap();
+    let output = db.validate();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{err}");
+    for token in ["overlapping", "a.yaml", "b.yaml", "left", "right", "007B:01C8"] {
+        assert!(err.contains(token), "{err}");
+    }
+
+    fs::write(&a, spec("left", Some(1), Some(1))).unwrap();
+    fs::write(&b, spec("right", Some(1), Some(2))).unwrap();
+    assert!(db.validate().status.success());
+    fs::write(&b, spec("right", Some(2), Some(1))).unwrap();
+    assert!(db.validate().status.success());
+    fs::write(&b, spec("right", Some(1), Some(1))).unwrap();
+    assert!(!db.validate().status.success());
+}

@@ -30,10 +30,14 @@ cargo run -p omnihid-cli -- probe --all
 2. 点击顶部 **“开启报文抓包助手”**，在网页驱动里触发单变量操作（如刷新电量、切 1000Hz -> 4000Hz、改 DPI 800 -> 1600）；
 3. 点击抽屉中的 **“保存草稿”**。保存成功后会显示完整路径；每次抓取单独保存在应用用户数据目录的 `drafts/` 下，不会覆盖旧草稿或自动加载为设备协议。
 4. 检查并完善草稿中的设备信息、报文字节偏移及命令，将审核后的 YAML 以唯一设备 ID 放入 `device-db/devices/`；
-5. 运行本地校验确保格式与安全规则全部通过：
+5. 运行本地校验确保格式、安全规则和设备指纹均无冲突：
    ```powershell
    cargo run -p omnihid-cli -- validate-db
    ```
+
+声明式文件只从 `device-db/devices/` 加载。[PAW3395 示例](examples/example-paw3395.yaml) 仅用于说明格式，不是经过验证的设备适配。不同文件即使 ID 不同，也不能声明有交集的匹配规则。VID、PID 必须匹配；省略 `usage_page` 或 `usage` 表示该字段不限。不要用连接方式或文件排列顺序来区分协议。如果同一设备的多个接口同时命中，运行时也不会自动挑选其中一个写入。
+
+`3554:FA09 / FF02:0002` 之前同时被模板和 ATK 适配声明，且两份协议描述的可写设置不同。在能用可靠证据区分前，此接口不提供声明式原生控制；保留设备发现和已配置的 WebHID 入口。`373B:11D8 / FF02:0002` 的 ATK 规则不变。恢复其他匹配规则时，请附上能够唯一标识该适配的描述符及验证依据。
 
 ### Tier 1：复杂协议 Rust 原生适配器
 对于需要多级 Feature Discovery 或复杂握手的协议（如 HID++ 2.0、QMK/VIA、OpenRazer），请在 `crates/omnihid-protocols/src/` 下实现 `ProtocolAdapter` Trait，并务必附带基于 `MockHidTransport` 的 Golden Packet 单元测试。

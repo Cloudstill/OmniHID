@@ -1,3 +1,4 @@
+# Documentation only; do not copy this fingerprint into the active database.
 schema_version: 1
 id: "example-paw3395-public"
 name: "Example PAW3395 Wireless Mouse (Template)"
@@ -7,7 +8,6 @@ category: "mouse"
 match:
   - vid: 0x3554
     pid: 0xFA09
-    connection: "dongle_24g"
     usage_page: 0xFF02
     usage: 0x0002
 

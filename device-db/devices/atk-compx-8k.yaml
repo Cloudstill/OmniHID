@@ -9,10 +9,6 @@ match_rules:
     pid: 0x11D8
     usage_page: 0xFF02
     usage: 0x0002
-  - vid: 0x3554
-    pid: 0xFA09
-    usage_page: 0xFF02
-    usage: 0x0002
 
 capabilities:
   battery:

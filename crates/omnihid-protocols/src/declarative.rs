@@ -73,6 +73,20 @@ pub struct MatchRule {
     pub usage: Option<u16>,
 }
 
+impl MatchRule {
+    /// The same concrete endpoint could satisfy both selectors. Unspecified
+    /// usage fields are wildcards, not separate protocol identities.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        fn compatible(a: Option<u16>, b: Option<u16>) -> bool {
+            a.is_none() || b.is_none() || a == b
+        }
+        self.vid == other.vid
+            && self.pid == other.pid
+            && compatible(self.usage_page, other.usage_page)
+            && compatible(self.usage, other.usage)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeclarativeProtocol {
     #[serde(rename = "type")]
@@ -499,7 +513,9 @@ mod tests {
     #[test]
     fn writable_controls_follow_commands_not_only_mouse_capabilities() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../device-db/devices");
-        let spec = DeclarativeDeviceSpec::load_from_yaml(dir.join("example-paw3395.yaml")).unwrap();
+        let template = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/examples/example-paw3395.yaml");
+        let spec = DeclarativeDeviceSpec::load_from_yaml(template).unwrap();
         assert!(spec.to_capability_manifest().mouse.unwrap().dpi_max > 0);
         let controls = spec.writable_controls();
         assert!(!controls.dpi);
