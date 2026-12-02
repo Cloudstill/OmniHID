@@ -3,7 +3,6 @@ import {
   BrowserWindow,
   ipcMain,
   Menu,
-  nativeImage,
   Notification,
   session,
   Tray,
@@ -15,6 +14,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { verifyPackage } from './package-check';
+import { createTrayIcon } from './tray-icon';
 import { desktopRuntimePaths } from './runtime-paths';
 import { claimDesktopInstance } from './single-instance';
 import { registerCaptureDraftIpc } from './capture-drafts';
@@ -348,11 +348,7 @@ function refreshTrayMenu(): void {
 }
 
 function createTray(): void {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#3b82f6"/><circle cx="8" cy="8" r="4" fill="#ffffff"/></svg>`;
-  const icon = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
-  );
-  tray = new Tray(icon);
+  tray = new Tray(createTrayIcon());
   tray.on('double-click', () => createMainWindow());
   refreshTrayMenu();
 }

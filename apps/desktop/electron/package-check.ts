@@ -3,11 +3,14 @@ import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { createTrayIcon } from './tray-icon';
 import type { desktopRuntimePaths } from './runtime-paths';
 
 /** Explicit packaging diagnostic. Never registers native settings, starts a watcher,
  * probes hardware, or reads/saves the user's scene profiles. */
 export async function verifyPackage(runtime: ReturnType<typeof desktopRuntimePaths>): Promise<void> {
+  // Exercise the real Electron image decoder used by the normal tray launch.
+  createTrayIcon();
   const cmd = runtime.nativeCommand('validate-db');
   await promisify(execFile)(cmd.file, cmd.args, { cwd: cmd.cwd, timeout: 15_000 });
   const empty = { total_raw_endpoints: 0, logical_devices: [], active_conflicts: [] };
