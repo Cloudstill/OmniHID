@@ -51,11 +51,13 @@ function installFixture() {
 
 function openBrowser(exe, profile) {
   const child = spawn(exe, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
-    '--disable-background-networking', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
+    '--disable-background-networking', '--no-first-run', '--no-default-browser-check',
+    '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
     { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
   let seq = 0, rx = '', stderr = '';
   const pending = new Map();
-  child.stderr.on('data', (data) => { stderr = (stderr + data).slice(-2000); });
+  child.stderr.setEncoding('utf8').on('data', (data) => { stderr = (stderr + data).slice(-4000); });
+  const diagnostics = () => `Chrome stderr: ${stderr.trim() || '(empty)'}`;
   let terminalError;
   const closed = new Promise((resolve) => child.once('close', () => resolve(true)));
   const retire = (why) => {
@@ -68,10 +70,12 @@ function openBrowser(exe, profile) {
     child.once('spawn', () => resolve(null));
     child.on('error', (error) => { retire(error); resolve(error); });
   });
-  child.once('exit', (code, signal) => retire(new Error(`Chrome exit ${code ?? signal}: ${stderr}`)));
+  child.once('exit', (code, signal) => retire(new Error(`Chrome exit ${code ?? signal}: ${diagnostics()}`)));
   // The browser can close the input pipe while a CDP command is still in transit.
   child.stdio[3].on('error', retire);
-  child.stdio[4].setEncoding('utf8').on('data', (chunk) => {
+  const output = child.stdio[4];
+  output.on('error', (error) => retire(new Error(`Chrome CDP read failed: ${diagnostics()}`, { cause: error })));
+  output.setEncoding('utf8').on('data', (chunk) => {
     rx += chunk;
     for (;;) {
       const ix = rx.indexOf('\0'); if (ix === -1) break;
@@ -81,15 +85,30 @@ function openBrowser(exe, profile) {
       if (result.error) cb.reject(Error(result.error.message)); else cb.resolve(result.result);
     }
   });
-  async function send(method, params = {}, sessionId) {
+  async function send(method, params = {}, sessionId, timeoutMs = 12000) {
     const error = await launch;
     if (error || terminalError) throw error ?? terminalError;
     return new Promise((resolve, reject) => {
       const id = ++seq;
-      const timeout = setTimeout(() => { pending.delete(id); reject(Error('Chrome timeout: ' + method)); }, 12000);
+      const timeout = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Chrome timeout: ${method} (${timeoutMs}ms); ${diagnostics()}`));
+      }, timeoutMs);
       pending.set(id, { resolve: (v) => { clearTimeout(timeout); resolve(v); }, reject: (e) => { clearTimeout(timeout); reject(e); } });
       child.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
     });
+  }
+  async function waitForStartupTab() {
+    // The OS spawn event is not CDP readiness. The launched browser already
+    // opens about:blank; reuse it instead of racing startup to create a tab.
+    const deadline = performance.now() + 30000;
+    for (let remaining; (remaining = Math.floor(deadline - performance.now())) > 0;) {
+      const { targetInfos } = await send('Target.getTargets', {}, undefined, remaining);
+      const page = targetInfos.find((target) => target.type === 'page' && target.url === 'about:blank');
+      if (page) return page.targetId;
+      await delay(Math.min(100, remaining));
+    }
+    throw new Error(`Chrome started without an about:blank page; ${diagnostics()}`);
   }
   const waitForClose = (ms) => Promise.race([closed, delay(ms, false, { ref: false })]);
 
@@ -105,10 +124,10 @@ function openBrowser(exe, profile) {
     }
   }
 
-  return { send, close };
+  return { send, waitForStartupTab, close };
 }
 
-test('profile setup survives failures, preserves existing rules, and exposes only writable controls', { timeout: 55000 }, async (t) => {
+test('profile setup survives failures, preserves existing rules, and exposes only writable controls', { timeout: 70000 }, async (t) => {
   const dist = path.resolve(__dirname, '../dist');
   assert.ok(fs.existsSync(path.join(dist, 'index.html')), 'Build the desktop renderer first');
   const server = http.createServer((req, res) => {
@@ -131,7 +150,7 @@ test('profile setup survives failures, preserves existing rules, and exposes onl
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
   });
   browser = openBrowser(exe, dir);
-  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+  const targetId = await browser.waitForStartupTab();
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params) => browser.send(method, params, sessionId);
   const evaluate = async (expression) => {
