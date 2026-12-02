@@ -96,10 +96,27 @@ struct ProbeReport {
 
 fn enrich_with_declarative_specs(devices: &mut [LogicalDevice], specs: &[DeclarativeDeviceSpec]) {
     for dev in devices {
-        if let Some((spec, endpoint)) = specs.iter().find_map(|spec| {
-            spec.find_matching_endpoint(&dev.endpoints)
-                .map(|endpoint| (spec, endpoint))
-        }) {
+        let mut matches = specs.iter().flat_map(|spec| {
+            dev.endpoints.iter().filter_map(move |ep| {
+                spec.matches_endpoint(ep).then_some((spec, ep))
+            })
+        });
+        if let Some((spec, endpoint)) = matches.next() {
+            // The settings commands resolve the published spec ID again. A duplicate
+            // ID is ambiguous even if the other record matches a different endpoint.
+            let unique_id = specs.iter().filter(|s| s.id == spec.id).count() == 1;
+            if matches.next().is_some() || !unique_id {
+                dev.config_endpoint = None;
+                dev.adapter_tier = if dev.webhid_fallback.is_some() {
+                    AdapterTier::WebhidOnly
+                } else {
+                    AdapterTier::Unknown
+                };
+                dev.protocol_hint = Some("ambiguous_declarative_match".into());
+                dev.capabilities = Default::default();
+                dev.writable_controls = Default::default();
+                continue;
+            }
             dev.config_endpoint = Some(endpoint.clone());
             dev.adapter_tier = AdapterTier::Declarative;
             dev.protocol_hint = Some(format!("declarative:{}", spec.id));
@@ -563,6 +580,74 @@ fn print_device_line(dev: &LogicalDevice) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_device() -> LogicalDevice {
+        let ep = omnihid_core::HidEndpointInfo {
+            path: "in-memory endpoint".into(),
+            vid: 0x373b,
+            pid: 0x11d8,
+            version_number: 0,
+            usage_page: 0xff02,
+            usage: 2,
+            interface_number: None,
+            input_report_len: 0,
+            output_report_len: 0,
+            feature_report_len: 0,
+            manufacturer: None,
+            product: None,
+            serial_number: None,
+        };
+        DiscoveryEngine::new(DeviceDatabase::default())
+            .build_logical_devices(
+                vec![ep],
+                &HashSet::new(),
+                &StateCache::default(),
+                &LeaseManager::new(),
+            )
+            .pop()
+            .unwrap()
+    }
+
+    fn test_spec() -> DeclarativeDeviceSpec {
+        DeclarativeDeviceSpec::load_from_yaml(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../device-db/devices/atk-compx-8k.yaml"),
+        )
+        .unwrap()
+    }
+
+    fn assert_no_native_access(dev: &LogicalDevice) {
+        assert_eq!(dev.protocol_hint.as_deref(), Some("ambiguous_declarative_match"));
+        assert!(dev.config_endpoint.is_none());
+        assert_eq!(dev.writable_controls, Default::default());
+        assert_eq!(dev.capabilities, Default::default());
+    }
+
+    #[test]
+    fn only_a_unique_spec_and_endpoint_can_enable_native_controls() {
+        let atk = test_spec();
+        let mut other = atk.clone();
+        other.id = "alternative".into();
+        let mut dev = test_device();
+        enrich_with_declarative_specs(std::slice::from_mut(&mut dev), std::slice::from_ref(&atk));
+        assert!(dev.writable_controls.dpi && dev.config_endpoint.is_some());
+        for ordered in [[&atk, &other], [&other, &atk]] {
+            let specs = ordered.map(Clone::clone);
+            enrich_with_declarative_specs(std::slice::from_mut(&mut dev), &specs);
+            assert_no_native_access(&dev);
+        }
+
+        let mut duplicate_id = atk.clone();
+        duplicate_id.match_rules.clear(); // Cannot match this device, but shares its lookup key.
+        enrich_with_declarative_specs(std::slice::from_mut(&mut dev), &[duplicate_id, atk.clone()]);
+        assert_no_native_access(&dev);
+
+        let mut second = dev.endpoints[0].clone();
+        second.path = "other interface".into();
+        dev.endpoints.push(second);
+        enrich_with_declarative_specs(std::slice::from_mut(&mut dev), &[atk]);
+        assert_no_native_access(&dev);
+    }
 
     #[test]
     fn foreground_watcher_reports_loss_as_explicit_null() {
