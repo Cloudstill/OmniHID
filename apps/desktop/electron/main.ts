@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { verifyPackage } from './package-check';
 import { desktopRuntimePaths } from './runtime-paths';
 import { claimDesktopInstance } from './single-instance';
 import { registerCaptureDraftIpc } from './capture-drafts';
@@ -542,7 +543,19 @@ function registerIpcHandlers(): void {
   });
 }
 
-if (claimDesktopInstance(app, () => { if (!isQuitting) createMainWindow(); })) {
+if (app.isPackaged && process.argv.includes('--verify-package')) {
+  // The hidden window closes before we record success. Do not let Electron quit mid-check.
+  app.on('window-all-closed', () => {});
+  void app.whenReady().then(async () => {
+    await verifyPackage(runtime);
+    // A fixed exclusive receipt works even for Windows GUI executables with no stdout.
+    if (process.argv.includes('--verify-package-receipt')) {
+      fs.writeFileSync(path.join(app.getPath('userData'), 'omnihid-package-verified'),
+        'OK\n', { flag: 'wx' });
+    }
+    app.exit(0);
+  }).catch(error => { console.error('Package validation failed:', error); app.exit(1); });
+} else if (claimDesktopInstance(app, () => { if (!isQuitting) createMainWindow(); })) {
   app.whenReady().then(async () => {
     registerIpcHandlers();
     createTray();

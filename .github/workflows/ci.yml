@@ -43,6 +43,27 @@ jobs:
       - name: Typecheck & build desktop shell
         run: pnpm --filter @omnihid/desktop run typecheck && pnpm --filter @omnihid/desktop run build
 
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile bundled CLI
+        run: cargo build --release --locked -p omnihid-cli
+      - name: Stage and verify a relocated unsigned portable candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $staging = Join-Path $env:RUNNER_TEMP 'OmniHID-staged'
+          $portable = Join-Path $env:RUNNER_TEMP 'OmniHID portable x64'
+          node scripts/package-portable.cjs "$staging"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item -LiteralPath $staging -Destination $portable
+          node scripts/smoke-portable.cjs "$portable"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omnihid-windows-x64-portable-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/OmniHID portable x64/
+          if-no-files-found: error
+          retention-days: 7
+
   desktop-renderer:
     runs-on: ubuntu-latest
     steps:
