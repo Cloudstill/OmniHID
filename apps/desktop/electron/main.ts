@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { desktopRuntimePaths } from './runtime-paths';
 import { claimDesktopInstance } from './single-instance';
 import { registerCaptureDraftIpc } from './capture-drafts';
 import { foregroundReader, superviseWatcher } from './watcher';
@@ -52,19 +53,15 @@ let snifferEnabled = false;
 let isQuitting = false;
 const lastLowBatteryAlertMs = new Map<string, number>();
 
-const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
-const DB_DIR = path.join(REPO_ROOT, 'device-db');
-const PROFILES_FILE = path.join(REPO_ROOT, '.omnihid', 'profiles.json');
+const runtime = desktopRuntimePaths({
+  packaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+  userData: app.getPath('userData'),
+  developmentRoot: path.resolve(__dirname, '..', '..', '..'),
+  platform: process.platform,
+});
 
-function resolveCliBinary(): string {
-  const releaseBin = path.join(REPO_ROOT, 'target', 'release', 'omnihid-cli.exe');
-  if (fs.existsSync(releaseBin)) return releaseBin;
-  const debugBin = path.join(REPO_ROOT, 'target', 'debug', 'omnihid-cli.exe');
-  if (fs.existsSync(debugBin)) return debugBin;
-  return 'omnihid-cli';
-}
-
-const profiles = createProfileStore(PROFILES_FILE, (error) => {
+const profiles = createProfileStore(runtime.profilesFile, (error) => {
   console.warn('OmniHID profile config could not load:', error);
 });
 
@@ -84,8 +81,9 @@ function applyDeviceSetting(
     const args = 'rateHz' in setting
       ? ['set-polling', '--device-id', deviceId, '--rate', String(setting.rateHz)]
       : ['set-dpi', '--device-id', deviceId, '--dpi', String(setting.dpi)];
-    const { stdout } = await execFileAsync(resolveCliBinary(), ['--db-dir', DB_DIR, ...args], {
-      cwd: REPO_ROOT,
+    const command = runtime.nativeCommand(...args);
+    const { stdout } = await execFileAsync(command.file, command.args, {
+      cwd: command.cwd,
       timeout: 5000,
     });
     return JSON.parse(stdout);
@@ -156,10 +154,11 @@ function maybeNotifyLowBattery(devices: LogicalDevice[]): void {
 
 const runProbe = createProbeQueue(async (handshake) => {
   const { stdout } = await nativeQueue.run(() => {
-    const args = ['--db-dir', DB_DIR, 'probe', '--json'];
+    const args = ['probe', '--json'];
     if (handshake && !activeWebHid?.target) args.push('--handshake');
-    return execFileAsync(resolveCliBinary(), args, {
-      cwd: REPO_ROOT,
+    const command = runtime.nativeCommand(...args);
+    return execFileAsync(command.file, command.args, {
+      cwd: command.cwd,
       timeout: 8000,
       maxBuffer: 4 * 1024 * 1024,
     });
@@ -209,10 +208,10 @@ function startBackgroundBridges(): void {
   };
 
   if (process.platform === 'win32') {
-    const start = (...args: string[]) => spawn(resolveCliBinary(), ['--db-dir', DB_DIR, ...args], {
-      cwd: REPO_ROOT,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
+    const start = (...args: string[]) => {
+      const command = runtime.nativeCommand(...args);
+      return spawn(command.file, command.args, { cwd: command.cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    };
     stopHotplug = superviseWatcher({
       launch: () => start('watch', '--json'),
       consume: () => changed,
@@ -276,7 +275,7 @@ function createMainWindow(): void {
     },
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devUrl = !app.isPackaged && process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
@@ -358,7 +357,7 @@ function createTray(): void {
 }
 
 function readWebHidDirectory(): WebHidFallback[] {
-  const file = path.join(DB_DIR, 'webhid-directory', 'vendors.json');
+  const file = path.join(runtime.dbDir, 'webhid-directory', 'vendors.json');
   if (!fs.existsSync(file)) return [];
   return JSON.parse(fs.readFileSync(file, 'utf-8')).entries ?? [];
 }
